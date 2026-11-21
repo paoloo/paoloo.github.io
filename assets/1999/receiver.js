@@ -11,6 +11,71 @@
   updateClock();
   setInterval(updateClock, 1000);
 
+  // The wall: the page's name hashed into a glitched byte plot. Same seed, same picture.
+  document.querySelectorAll('canvas[data-seed]').forEach(wall => {
+    try {
+      const W = 1600, H = 360, g = wall.getContext('2d');
+      wall.width = W; wall.height = H;
+      const seed = wall.dataset.seed;
+      let h = 2166136261;
+      for (let i = 0; i < seed.length; i++) h = Math.imul(h ^ seed.charCodeAt(i), 16777619) >>> 0;
+      const rnd = () => { h ^= h << 13; h >>>= 0; h ^= h >>> 17; h ^= h << 5; h >>>= 0; return h / 4294967296; };
+      const pick = a => a[Math.floor(rnd() * a.length)];
+      const K = '#000', WH = '#f2f2f2', PAL = ['#b8f28a', '#3fa34d', '#ff6b5a', '#8a1c1c', '#d9c36a', '#5a3d8a', '#78c8ff'];
+      const t1 = pick(PAL), t2 = pick(PAL);
+      const colour = (b, thin) => {
+        if (b === 0 || (thin > 1 && (b * 31 + (b >> 2)) % thin)) return K;
+        if (b < 0x30) return b & 1 ? K : t1;
+        if (b < 0x7f) return b & 4 ? WH : K;      // printable ascii reads as white noise
+        if (b < 0xa0) return b & 2 ? '#ff6b5a' : K;
+        if (b < 0xc0) return b & 8 ? t2 : K;
+        if (b < 0xe0) return b & 1 ? '#3fa34d' : K;
+        return b & 16 ? '#b8f28a' : K;
+      };
+      g.fillStyle = K; g.fillRect(0, 0, W, H);
+      for (let sx = 0; sx < W;) {
+        const sw = pick([60, 100, 160, 220, 300]), bs = pick([2, 3, 4, 4, 6, 8, 12]), st = pick([1, 1, 2, 3]), thin = pick([1, 2, 2, 3, 4, 6]);
+        for (let y = 0; y < H; y += bs * st) for (let cx = 0; cx * bs < sw; cx++) {
+          const c = colour(Math.floor(rnd() * 256), thin);
+          if (c !== K) { g.fillStyle = c; g.fillRect(sx + cx * bs, y, bs, bs * st); }
+        }
+        sx += sw;
+      }
+      // tear horizontal bands sideways, like a bad VHS tracking line
+      for (let y = 0; y < H;) {
+        const bh = pick([2, 4, 6, 10, 24, 60]);
+        if (rnd() < .5) {
+          const shift = Math.floor(rnd() * 400) - 200;
+          g.drawImage(wall, 0, y, W, bh, shift, y, W, bh);
+          g.drawImage(wall, 0, y, W, bh, shift + (shift < 0 ? W : -W), y, W, bh);
+        }
+        y += bh;
+      }
+      for (let i = 0; i < 6; i++) { g.fillStyle = pick([K, K, K, K, t1, WH]); g.fillRect(Math.floor(rnd() * W), Math.floor(rnd() * H), pick([40, 80, 140]), pick([80, 140, 220])); }
+      // a faint sigil burned into the noise
+      g.strokeStyle = 'rgba(0,0,0,.85)'; g.lineWidth = 10;
+      const cx = W * .78, cy = H * .5, r = H * .36;
+      g.beginPath(); g.arc(cx, cy, r, 0, Math.PI * 2); g.stroke();
+      g.beginPath();
+      for (let k = 0; k <= 5; k++) { const a = -Math.PI / 2 + k * 4 * Math.PI / 5; g[k ? 'lineTo' : 'moveTo'](cx + r * Math.cos(a), cy + r * Math.sin(a)); }
+      g.stroke();
+    } catch {
+      // a black wall is fine
+    }
+  });
+
+  // Light up the strip link for the section in view.
+  const stripLinks = [...document.querySelectorAll('.strip a[href^="#"]:not(.name)')];
+  if ('IntersectionObserver' in window && stripLinks.length) {
+    const observer = new IntersectionObserver(entries => {
+      entries.forEach(entry => {
+        if (!entry.isIntersecting) return;
+        stripLinks.forEach(a => a.classList.toggle('here', a.getAttribute('href') === `#${entry.target.id}`));
+      });
+    }, { rootMargin: '-45% 0px -50% 0px' });
+    stripLinks.forEach(a => { const target = document.querySelector(a.getAttribute('href')); if (target) observer.observe(target); });
+  }
+
   const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
   const buttonImages = [...document.querySelectorAll('.button-wall img')];
   const stillFrames = new Map();
