@@ -80,16 +80,6 @@ canvas {
   transform: translateY(0);
 }
 
-.sky-canvas {
-  position: fixed;
-  inset: 0;
-  width: 100vw;
-  height: 100vh;
-  opacity: 0.42;
-  pointer-events: none;
-  z-index: -3;
-}
-
 .site-header {
   position: sticky;
   top: 0;
@@ -2124,6 +2114,13 @@ h1 {
   accent-color: var(--green);
 }
 
+.bezier-scale-label {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-variant-numeric: tabular-nums;
+}
+
 .bezier-check {
   align-content: center;
   grid-template-columns: auto minmax(0, 1fr);
@@ -2282,6 +2279,11 @@ h1 {
   display: flex;
   flex-wrap: wrap;
   gap: 10px;
+}
+
+.bezier-import-status {
+  align-self: center;
+  color: var(--muted);
 }
 
 .bezier-usage {
