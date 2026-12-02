@@ -87,37 +87,6 @@
             <input type="range" min="0.45" max="1.15" step="0.01" value="0.55" data-bezier-scale>
           </label>
           <label>
-            <span>Limb darkening law</span>
-            <select data-bezier-limb-law aria-describedby="bezier-limb-note">
-              <option value="quadratic">Quadratic (2 coefficients)</option>
-              <option value="nonlinear">Claret nonlinear (4 coefficients)</option>
-            </select>
-          </label>
-          <label data-limb-quadratic>
-            <span>Limb darkening u1</span>
-            <input type="range" min="0" max="2" step="0.01" value="0.48" data-bezier-u1 aria-describedby="bezier-limb-note">
-          </label>
-          <label data-limb-quadratic>
-            <span>Limb darkening u2</span>
-            <input type="range" min="-1" max="1" step="0.01" value="0.1" data-bezier-u2 aria-describedby="bezier-limb-note">
-          </label>
-          <label data-limb-nonlinear hidden>
-            <span>a1 (μ<sup>1/2</sup>)</span>
-            <input type="number" step="any" value="0" data-limb-coefficient aria-describedby="bezier-limb-note">
-          </label>
-          <label data-limb-nonlinear hidden>
-            <span>a2 (μ)</span>
-            <input type="number" step="any" value="0.68" data-limb-coefficient aria-describedby="bezier-limb-note">
-          </label>
-          <label data-limb-nonlinear hidden>
-            <span>a3 (μ<sup>3/2</sup>)</span>
-            <input type="number" step="any" value="0" data-limb-coefficient aria-describedby="bezier-limb-note">
-          </label>
-          <label data-limb-nonlinear hidden>
-            <span>a4 (μ<sup>2</sup>)</span>
-            <input type="number" step="any" value="-0.1" data-limb-coefficient aria-describedby="bezier-limb-note">
-          </label>
-          <label>
             <span>Impact parameter b</span>
             <input type="range" min="0" max="0.95" step="0.01" value="0.25" data-bezier-b>
           </label>
@@ -162,7 +131,6 @@
             <span>Circle comparison</span>
           </label>
         </div>
-        <small class="bezier-limb-note" id="bezier-limb-note" data-bezier-limb-note></small>
 
         <div class="bezier-custom-guide" data-custom-guide hidden>
           <div>
@@ -175,6 +143,74 @@
           </div>
           <div class="bezier-custom-count" data-custom-guide-count>0 / 3 anchors</div>
         </div>
+      </section>
+
+      <section class="bezier-workspace" aria-label="Bezier transit simulator">
+        <article class="bezier-panel bezier-stage-panel">
+          <div class="bezier-panel-header">
+            <div>
+              <span>2D occultation plane</span>
+              <strong data-bezier-stage-title>Shadow across stellar disk</strong>
+            </div>
+            <small data-bezier-anchor-count>Anchors 0</small>
+          </div>
+          <canvas
+            class="bezier-stage-canvas"
+            data-bezier-stage
+            aria-label="Animated Bezier structure crossing a stellar disk"
+          ></canvas>
+        </article>
+
+        <article class="bezier-panel bezier-curve-panel">
+          <div class="bezier-panel-header">
+            <div>
+              <span>Relative flux</span>
+              <strong data-bezier-curve-title>Light curve and fitted-circle residual</strong>
+            </div>
+            <small data-bezier-depth title="Depth of the instantaneous model before cadence averaging">Depth 0 ppt</small>
+          </div>
+          <div class="bezier-limb-controls">
+            <div class="bezier-slider-grid" role="group" aria-label="Limb darkening settings">
+              <label class="bezier-limb-law">
+                <span>Limb darkening law</span>
+                <select data-bezier-limb-law aria-describedby="bezier-limb-note">
+                  <option value="quadratic">Quadratic (2 coefficients)</option>
+                  <option value="nonlinear">Claret nonlinear (4 coefficients)</option>
+                </select>
+              </label>
+              <label data-limb-quadratic>
+                <span>Limb darkening u1</span>
+                <input type="range" min="0" max="2" step="0.01" value="0.48" data-bezier-u1 aria-describedby="bezier-limb-note">
+              </label>
+              <label data-limb-quadratic>
+                <span>Limb darkening u2</span>
+                <input type="range" min="-1" max="1" step="0.01" value="0.1" data-bezier-u2 aria-describedby="bezier-limb-note">
+              </label>
+              <label data-limb-nonlinear hidden>
+                <span>a1 (μ<sup>1/2</sup>)</span>
+                <input type="number" step="any" value="0" data-limb-coefficient aria-describedby="bezier-limb-note">
+              </label>
+              <label data-limb-nonlinear hidden>
+                <span>a2 (μ)</span>
+                <input type="number" step="any" value="0.68" data-limb-coefficient aria-describedby="bezier-limb-note">
+              </label>
+              <label data-limb-nonlinear hidden>
+                <span>a3 (μ<sup>3/2</sup>)</span>
+                <input type="number" step="any" value="0" data-limb-coefficient aria-describedby="bezier-limb-note">
+              </label>
+              <label data-limb-nonlinear hidden>
+                <span>a4 (μ<sup>2</sup>)</span>
+                <input type="number" step="any" value="-0.1" data-limb-coefficient aria-describedby="bezier-limb-note">
+              </label>
+            </div>
+            <small class="bezier-limb-note" id="bezier-limb-note" role="status" data-bezier-limb-note></small>
+          </div>
+          <canvas
+            class="bezier-curve-canvas"
+            data-bezier-curve
+            aria-label="Computed transit light curve for the selected Bezier structure"
+          ></canvas>
+        </article>
       </section>
 
       <section class="bezier-target" aria-labelledby="bezier-target-heading">
@@ -243,38 +279,6 @@
         </div>
       </section>
 
-      <section class="bezier-workspace" aria-label="Bezier transit simulator">
-        <article class="bezier-panel bezier-stage-panel">
-          <div class="bezier-panel-header">
-            <div>
-              <span>2D occultation plane</span>
-              <strong data-bezier-stage-title>Shadow across stellar disk</strong>
-            </div>
-            <small data-bezier-anchor-count>Anchors 0</small>
-          </div>
-          <canvas
-            class="bezier-stage-canvas"
-            data-bezier-stage
-            aria-label="Animated Bezier structure crossing a stellar disk"
-          ></canvas>
-        </article>
-
-        <article class="bezier-panel bezier-curve-panel">
-          <div class="bezier-panel-header">
-            <div>
-              <span>Relative flux</span>
-              <strong data-bezier-curve-title>Light curve and fitted-circle residual</strong>
-            </div>
-            <small data-bezier-depth title="Depth of the instantaneous model before cadence averaging">Depth 0 ppt</small>
-          </div>
-          <canvas
-            class="bezier-curve-canvas"
-            data-bezier-curve
-            aria-label="Computed transit light curve for the selected Bezier structure"
-          ></canvas>
-        </article>
-      </section>
-
       <section class="bezier-export" aria-label="Light curve export and fit summary">
         <div class="bezier-export-actions">
           <button class="button button-primary" type="button" data-bezier-download>
@@ -295,7 +299,7 @@
           </label>
           <label>
             <span>Period (days)</span>
-            <input type="number" min="0.05" step="any" value="3.5225" data-bezier-period>
+            <input type="number" min="0.05" step="any" value="3.5225" data-bezier-period aria-describedby="bezier-repeat-warning">
           </label>
           <label>
             <span>Epoch offset (days)</span>
@@ -318,6 +322,7 @@
               <option value="kepler">Kepler-like gaps (3 d every 30 d)</option>
             </select>
           </label>
+          <p class="bezier-repeat-warning" id="bezier-repeat-warning" role="status" data-bezier-repeat-warning></p>
         </div>
         <details class="bezier-usage">
           <summary>Load in Python (lightkurve)</summary>

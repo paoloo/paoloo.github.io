@@ -47,6 +47,7 @@
   const exposureInput = root.querySelector("[data-bezier-exposure]");
   const repeatInput = root.querySelector("[data-bezier-repeat]");
   const periodInput = root.querySelector("[data-bezier-period]");
+  const repeatWarning = root.querySelector("[data-bezier-repeat-warning]");
   const epochInput = root.querySelector("[data-bezier-epoch]");
   const spanSelect = root.querySelector("[data-bezier-span]");
   const gapSelect = root.querySelector("[data-bezier-gap]");
@@ -181,8 +182,22 @@
     return [Math.min(...intensities), Math.max(...intensities)];
   }
 
-  function claretPeak(coefficients) {
+  function claretSum(coefficients) {
+    // Compensate for rounding near the limit when summing decimal inputs.
+    let sum = 0;
+    let error = 0;
+    for (const coefficient of coefficients) {
+      const term = coefficient - error;
+      const next = sum + term;
+      error = (next - sum) - term;
+      sum = next;
+    }
+    return sum;
+  }
+
+  function claretPeak(coefficients, requirePositiveLimb = true) {
     if (!Array.isArray(coefficients) || coefficients.length !== 4 || !coefficients.every(Number.isFinite)) return null;
+    if (requirePositiveLimb && !(claretSum(coefficients) < 1)) return null;
     const [minimum, maximum] = claretIntensityRange(coefficients);
     return minimum >= -1e-12 && Number.isFinite(maximum) ? maximum : null;
   }
@@ -584,10 +599,14 @@
     return clamp(1 - (right - left) / width, 0, 1);
   }
 
+  function exposureDays() {
+    return state.finiteExposure ? state.cadenceSec / SECONDS_PER_DAY : 0;
+  }
+
   function makeObserver(seed) {
     const gauss = makeGaussian(mulberry32(seed));
     const sigma = state.noisePpm / 1e6;
-    const width = state.finiteExposure ? state.cadenceSec / SECONDS_PER_DAY / transitWindowDays() : 0;
+    const width = exposureDays() / transitWindowDays();
     return phase => {
       const model = exposureModelAt(phase, width);
       const fluxErr = model * sigma;
@@ -633,6 +652,25 @@
     })).filter(gap => gap.start < gap.end);
     const count = steps - gaps.reduce((sum, gap) => sum + gap.end - gap.start, 0);
     return { spanDays, steps, gaps, count };
+  }
+
+  function repeatExportWarning() {
+    if (!state.repeat) return "";
+    const period = periodInput.valueAsNumber;
+    if (!Number.isFinite(period) || period < Number(periodInput.min)) {
+      return `Enter a repeat period of at least ${periodInput.min} days.`;
+    }
+    const first = state.curve.findIndex(point => point.flux < 1);
+    if (first < 0) return "";
+    const last = state.curve.findLastIndex(point => point.flux < 1);
+    // Linear interpolation extends the dip to its adjacent baseline samples.
+    const start = state.curve[Math.max(0, first - 1)].phase;
+    const end = state.curve[Math.min(state.curve.length - 1, last + 1)].phase;
+    // Nearest-epoch sampling switches at ±period/2. Cover both sides of midtime.
+    const minimum = 2 * Math.max(-phaseToTime(start), phaseToTime(end)) + exposureDays();
+    if (period > minimum) return "";
+    const suggested = (Math.floor(minimum * 10000) + 1) / 10000;
+    return `Repeat period is too short to include the full transit. Use ${suggested.toFixed(4)} days or longer, or turn off Repeat transits.`;
   }
 
   function invalidateCurve() {
@@ -1469,11 +1507,16 @@
       : "Shadow across stellar disk";
 
     const sampling = state.repeat ? repeatSampling() : null;
+    const warning = repeatExportWarning();
+    repeatWarning.textContent = warning;
+    downloadButton.disabled = Boolean(warning);
+    if (warning) periodInput.setAttribute("aria-invalid", "true");
+    else periodInput.removeAttribute("aria-invalid");
     sumNodes.duration.textContent = sampling
       ? `${sampling.spanDays} d`
       : `${(transitWindowDays() * 24).toFixed(2)} h`;
     sumNodes.cadence.textContent = `${state.cadenceSec / 60} min`;
-    sumNodes.points.textContent = String(sampling ? sampling.count : state.observedCurve.length);
+    sumNodes.points.textContent = warning ? "—" : String(sampling ? sampling.count : state.observedCurve.length);
     sumNodes.depth.textContent = `${state.depthPpt.toFixed(1)} ppt`;
     sumNodes.rp.textContent = state.equivalentRadius.toFixed(4);
     sumNodes.fitRp.textContent = state.fit ? state.fit.p.toFixed(4) : "—";
@@ -1484,15 +1527,29 @@
 
   function updateLimbNote() {
     const nonlinear = state.limbLaw === "nonlinear";
-    if (nonlinear && claretInputs.some(input => input.getAttribute("aria-invalid") === "true")) {
-      limbNote.textContent = "Enter four finite coefficients that give nonnegative intensity across the disk. The curve uses the last valid values.";
-    } else if (!nonlinear && state.u1 + state.u2 > 1 + 1e-12) {
-      limbNote.textContent = "Intensity reaches zero inside the stellar limb for these coefficients.";
-    } else if (!nonlinear && state.u1 + 2 * state.u2 < -1e-12) {
-      limbNote.textContent = "These coefficients brighten the outer limb.";
-    } else {
-      limbNote.textContent = `Limb intensity is ${(100 * limbIntensity(0)).toFixed(0)}% of the center.`;
+    const invalid = nonlinear && claretInputs.some(input => input.getAttribute("aria-invalid") === "true");
+    const intensity = `Limb intensity is ${(100 * limbIntensity(0)).toFixed(0)}% of the center.`;
+    let message = intensity;
+    if (nonlinear) {
+      const sum = claretSum(claretInputs.map(input => input.valueAsNumber));
+      if (Number.isFinite(sum)) {
+        const rounded = Number(sum.toPrecision(12));
+        const displayed = rounded === 1 ? sum : rounded;
+        message = `Coefficient sum ${displayed} (must be below 1).`;
+        if (sum < 1) {
+          message += invalid ? " The profile must have nonnegative intensity across the disk." : ` ${intensity}`;
+        }
+      } else {
+        message = "Enter four finite coefficients whose sum is below 1.";
+      }
+      if (invalid) message += " The curve uses the last valid values.";
+    } else if (state.u1 + state.u2 > 1 + 1e-12) {
+      message = "Intensity reaches zero inside the stellar limb for these coefficients.";
+    } else if (state.u1 + 2 * state.u2 < -1e-12) {
+      message = "These coefficients brighten the outer limb.";
     }
+    limbNote.classList.toggle("is-invalid", invalid);
+    if (limbNote.textContent !== message) limbNote.textContent = message;
   }
 
   function syncLimbFields() {
@@ -1579,6 +1636,7 @@
         time: BJD_OFFSET + time, flux, fluxErr, model, epoch: 0
       }));
     }
+    if (repeatExportWarning()) return null;
 
     const rows = [];
     const observe = makeObserver((state.seed >>> 0) + 1);
@@ -1654,7 +1712,7 @@
   function onDownload() {
     refreshSimulation();
     const rows = exportRows();
-    downloadText("bezier_lightcurve.csv", buildCsv(rows));
+    if (rows) downloadText("bezier_lightcurve.csv", buildCsv(rows));
   }
 
   function onDownloadJson() {
@@ -1677,9 +1735,16 @@
     if (limbLaw !== "quadratic" && limbLaw !== "nonlinear") {
       throw new Error("Unknown limb-darkening law.");
     }
-    const claret = params.claret ?? defaultClaret;
-    const peak = claretPeak(claret);
-    if (peak === null) throw new Error("Invalid Claret coefficients. The intensity must be nonnegative across the disk.");
+    let claret = params.claret ?? defaultClaret;
+    let peak = claretPeak(claret);
+    if (peak === null && limbLaw === "quadratic" && claretPeak(claret, false) !== null) {
+      // Older quadratic projects could store an inactive zero-limb-intensity profile.
+      claret = defaultClaret;
+      peak = claretPeak(claret);
+    }
+    if (peak === null) {
+      throw new Error("Invalid Claret coefficients. Their sum must be below 1 and the intensity must be nonnegative across the disk.");
+    }
     let anchors = [];
     if ((model === "custom" || model === "random") && data.anchors !== undefined) {
       if (!Array.isArray(data.anchors)) throw new Error("Expected a list of anchors.");
@@ -1889,10 +1954,10 @@
 
   periodInput.addEventListener("input", () => {
     const value = periodInput.valueAsNumber;
-    if (Number.isFinite(value) && value >= 0.05) {
+    if (Number.isFinite(value) && value >= Number(periodInput.min)) {
       state.periodDays = value;
-      invalidateObservations();
     }
+    invalidateObservations();
   });
 
   epochInput.addEventListener("input", () => {
