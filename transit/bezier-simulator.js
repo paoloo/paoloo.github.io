@@ -10,6 +10,7 @@
   const SECONDS_PER_DAY = 86400;
   const MASK_ROWS = 512;          // vertical quadrature across two mask-coordinate units
   const CURVE_SAMPLES = 1121;     // includes the center of the time window
+  const LIMB_TABLE_STEPS = 256;
   const BJD_OFFSET = 2459500.0;   // arbitrary but documented epoch for exported times
 
   const stageCanvas = root.querySelector("[data-bezier-stage]");
@@ -32,9 +33,14 @@
   const widthValue = root.querySelector("[data-bezier-width-value]");
   const u1Input = root.querySelector("[data-bezier-u1]");
   const u2Input = root.querySelector("[data-bezier-u2]");
+  const limbLawInput = root.querySelector("[data-bezier-limb-law]");
+  const claretInputs = [...root.querySelectorAll("[data-limb-coefficient]")];
+  const defaultClaret = claretInputs.map(input => input.valueAsNumber);
+  const limbFields = [...root.querySelectorAll("[data-limb-quadratic], [data-limb-nonlinear]")];
   const limbNote = root.querySelector("[data-bezier-limb-note]");
   const bInput = root.querySelector("[data-bezier-b]");
   const speedInput = root.querySelector("[data-bezier-speed]");
+  const speedValue = root.querySelector("[data-bezier-speed-value]");
   const noiseInput = root.querySelector("[data-bezier-noise]");
   const cadenceInput = root.querySelector("[data-bezier-cadence]");
   const seedInput = root.querySelector("[data-bezier-seed]");
@@ -82,6 +88,9 @@
     width: Number(widthInput.value),
     u1: Number(u1Input.value),
     u2: Number(u2Input.value),
+    limbLaw: limbLawInput.value,
+    claret: defaultClaret,
+    claretPeak: 1,
     b: Number(bInput.value),
     mirrored: false,
     speed: Number(speedInput.value),
@@ -132,12 +141,54 @@
     };
   }
 
-  /* Preserve the clipped law for settings that used it in older projects. */
+  function claretIntensity(s, [a1, a2, a3, a4]) {
+    return 1 - (1 - s) * (a1 + a2 + a3 + a4 + s * (a2 + a3 + a4 + s * (a3 + a4 + s * a4)));
+  }
+
   function limbIntensity(mu) {
+    if (state.limbLaw === "nonlinear") return claretIntensity(Math.sqrt(mu), state.claret);
+    // Preserve the clipped law for settings that used it in older projects.
     return Math.max(0, 1 - state.u1 * (1 - mu) - state.u2 * (1 - mu) * (1 - mu));
   }
 
+  function claretIntensityRange(coefficients) {
+    const [a1, a2, a3, a4] = coefficients;
+    const derivative = s => a1 + s * (2 * a2 + s * (3 * a3 + s * 4 * a4));
+    // The derivative is monotone between roots of the second derivative.
+    const scale = Math.max(1, Math.abs(a2), Math.abs(a3), Math.abs(a4));
+    const [a, b, c] = [12 * (a4 / scale), 6 * (a3 / scale), 2 * (a2 / scale)];
+    const discriminant = b * b - 4 * a * c;
+    let roots = [];
+    if (a === 0 && b !== 0) roots = [-c / b];
+    if (a !== 0 && discriminant >= 0) {
+      const q = -0.5 * (b + (b < 0 ? -1 : 1) * Math.sqrt(discriminant));
+      if (q !== 0) roots = [q / a, c / q];
+    }
+    const knots = [0, ...roots.filter(s => s > 0 && s < 1).sort((x, y) => x - y), 1];
+    const intensities = knots.map(s => claretIntensity(s, coefficients));
+    for (let i = 1; i < knots.length; i += 1) {
+      let left = knots[i - 1];
+      let right = knots[i];
+      const sign = Math.sign(derivative(left));
+      if (sign * derivative(right) >= 0) continue;
+      for (let step = 0; step < 48; step += 1) {
+        const mid = (left + right) / 2;
+        if (Math.sign(derivative(mid)) === sign) left = mid;
+        else right = mid;
+      }
+      intensities.push(claretIntensity((left + right) / 2, coefficients));
+    }
+    return [Math.min(...intensities), Math.max(...intensities)];
+  }
+
+  function claretPeak(coefficients) {
+    if (!Array.isArray(coefficients) || coefficients.length !== 4 || !coefficients.every(Number.isFinite)) return null;
+    const [minimum, maximum] = claretIntensityRange(coefficients);
+    return minimum >= -1e-12 && Number.isFinite(maximum) ? maximum : null;
+  }
+
   function luminousRadius() {
+    if (state.limbLaw === "nonlinear") return 1;
     const { u1, u2 } = state;
     if (u1 + u2 <= 1) return 1;
     const mu = 1 - 2 / (u1 + Math.sqrt(u1 * u1 + 4 * u2));
@@ -145,12 +196,47 @@
   }
 
   function stellarFluxWithin(radius) {
+    if (state.limbLaw === "nonlinear") {
+      const rSquared = radius * radius;
+      const logMu = Math.log1p(-rSquared) / 2;
+      // r dr = -mu dmu, so each mu power has an analytic radial integral.
+      return TAU * state.claret.reduce((integral, coefficient, index) => {
+        const exponent = 2 + (index + 1) / 2;
+        const integratedPower = -Math.expm1(exponent * logMu) / exponent;
+        return integral + coefficient * (integratedPower - rSquared / 2);
+      }, rSquared / 2);
+    }
     const { u1, u2 } = state;
     const edge = u1 + u2 > 1 ? 2 / (u1 + Math.sqrt(u1 * u1 + 4 * u2)) : 1;
     const q = Math.min(edge, 1 - Math.sqrt(Math.max(0, 1 - radius * radius)));
     // With q = 1 - mu, the radial integration weight r dr is (1 - q) dq.
     return TAU * q * (1 - q * ((1 + u1) / 2 + q * ((u2 - u1) / 3 - q * u2 / 4)));
   }
+
+  function fractionalLimbPrimitive(power) {
+    // z = 1 - t^4 smooths (1 - z^2)^power at the stellar limb.
+    const density = t => 4 * t ** (3 + 4 * power) * (2 - t ** 4) ** power;
+    const step = 1 / LIMB_TABLE_STEPS;
+    const slopes = [0];
+    const integrals = [0];
+    for (let i = 1; i <= LIMB_TABLE_STEPS; i += 1) {
+      slopes[i] = density(i * step);
+      integrals[i] = integrals[i - 1]
+        + step * (slopes[i - 1] + 4 * density((i - 0.5) * step) + slopes[i]) / 6;
+    }
+    return z => {
+      const position = Math.sqrt(Math.sqrt(Math.max(0, 1 - Math.abs(z)))) * LIMB_TABLE_STEPS;
+      const i = Math.min(LIMB_TABLE_STEPS - 1, Math.floor(position));
+      const t = position - i;
+      const start = integrals[i];
+      const end = integrals[i + 1];
+      const tail = lerp(start, end, t * t * (3 - 2 * t))
+        + step * t * (1 - t) * ((1 - t) * slopes[i] - t * slopes[i + 1]);
+      return Math.sign(z) * (integrals[LIMB_TABLE_STEPS] - tail);
+    };
+  }
+  const halfMuPrimitive = fractionalLimbPrimitive(0.25);
+  const threeHalfMuPrimitive = fractionalLimbPrimitive(0.75);
 
   function cubicPoint(p0, p1, p2, p3, t) {
     const mt = 1 - t;
@@ -328,6 +414,9 @@
 
   function makeFluxModel() {
     const { scale, u1, u2 } = state;
+    const nonlinear = state.limbLaw === "nonlinear";
+    const [a1, a2, a3, a4] = nonlinear ? state.claret : [0, u1 + 2 * u2, 0, -u2];
+    const constant = nonlinear ? 1 - a1 - a2 - a3 - a4 : 1 - u1 - u2;
     const horizontalScale = scale * state.width;
     const radiusSquared = luminousRadius() ** 2;
     const y0 = trajectoryY();
@@ -339,27 +428,33 @@
       const hSquared = 1 - ySquared;
       const h = Math.sqrt(hSquared);
       const limbX = Math.sqrt(radiusSquared - ySquared);
-      rows.push({ hSquared, h, limbX, spans: spans.map(([a, b]) => [a * horizontalScale, b * horizontalScale]) });
+      const halfWeight = a1 * h * Math.sqrt(h);
+      const threeHalfWeight = a3 * hSquared * Math.sqrt(h);
+      rows.push({
+        hSquared, h, limbX, halfWeight, threeHalfWeight,
+        spans: spans.map(([a, b]) => [a * horizontalScale, b * horizontalScale])
+      });
     }
-    const constant = 1 - u1 - u2;
-    const muCoefficient = u1 + 2 * u2;
     const weight = 2 * scale / MASK_ROWS / state.totalStellarFlux;
     return centerX => {
       let blocked = 0;
-      for (const { hSquared, h, limbX, spans } of rows) {
+      for (const { hSquared, h, limbX, halfWeight, threeHalfWeight, spans } of rows) {
         for (const [a, b] of spans) {
           const left = Math.max(-limbX, centerX + a);
           const right = Math.min(limbX, centerX + b);
           if (left >= right) continue;
-          // At fixed y, I is a polynomial in mu = sqrt(h² - x²).
-          // Integrate over the clipped span, including a partial stellar-limb crossing.
+          // Integrate each intensity term over the stellar-limb-clipped span.
           const width = right - left;
-          blocked += width * (constant - u2 * (hSquared - (right ** 2 + right * left + left ** 2) / 3));
-          if (muCoefficient !== 0) {
+          blocked += width * (constant + a4 * (hSquared - (right ** 2 + right * left + left ** 2) / 3));
+          if (a2 !== 0) {
             const leftMu = Math.sqrt(Math.max(0, hSquared - left ** 2));
             const rightMu = Math.sqrt(Math.max(0, hSquared - right ** 2));
             const arc = Math.asin(clamp(right / h, -1, 1)) - Math.asin(clamp(left / h, -1, 1));
-            blocked += muCoefficient * (right * rightMu - left * leftMu + hSquared * arc) / 2;
+            blocked += a2 * (right * rightMu - left * leftMu + hSquared * arc) / 2;
+          }
+          if (halfWeight !== 0) blocked += halfWeight * (halfMuPrimitive(right / h) - halfMuPrimitive(left / h));
+          if (threeHalfWeight !== 0) {
+            blocked += threeHalfWeight * (threeHalfMuPrimitive(right / h) - threeHalfMuPrimitive(left / h));
           }
         }
       }
@@ -596,9 +691,17 @@
     updateReadouts();
   }
 
-  function parseTargetCsv(source) {
-    const metadata = new Map();
+  function parseTarget(source) {
     const lines = source.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+    const tessHeader = /^#?\s*TBJD\s+normflux\s+error\s+quality$/i;
+    if (lines.some(line => tessHeader.test(line))) {
+      return parseTessTarget(lines.filter(line => !line.startsWith("#") && !tessHeader.test(line)));
+    }
+    return parseTargetCsv(lines);
+  }
+
+  function parseTargetCsv(lines) {
+    const metadata = new Map();
     const data = lines.filter(line => {
       if (!line.startsWith("#")) return true;
       const field = line.match(/^#\s*(\w+):\s*(.*)$/);
@@ -614,7 +717,7 @@
     const errorIndex = header.indexOf("flux_err");
     if (timeIndex < 0 || fluxIndex < 0) throw new Error("The CSV must have time and flux columns.");
 
-    const points = data.map((line, index) => {
+    const points = sortedTargetPoints(data.map((line, index) => {
       const fields = csvFields(line);
       const numberAt = column => fields[column] ? Number(fields[column]) : NaN;
       const time = numberAt(timeIndex);
@@ -623,18 +726,68 @@
         throw new Error(`Data row ${index + 1} needs finite time and flux values.`);
       }
       return { time, flux, fluxErr: numberAt(errorIndex) };
-    }).sort((a, b) => a.time - b.time);
-    if (points.length < 5) throw new Error("At least five samples are needed to compare a transit.");
-    if (points.some((point, index) => index > 0 && point.time === points[index - 1].time)) {
-      throw new Error("Each sample needs a distinct time. Bin duplicate times first.");
-    }
-    const span = points.at(-1).time - points[0].time;
-    if (!Number.isFinite(span)) throw new Error("The target times span too large an interval.");
+    }));
     const exposure = Number(metadata.get("cadence_sec")) / 60;
     return {
       points,
-      midtime: points[0].time + span / 2,
+      midtime: points[0].time + (points.at(-1).time - points[0].time) / 2,
       exposure: metadata.get("finite_exposure") === "true" && exposure > 0 && exposure <= 1440 ? exposure : 0
+    };
+  }
+
+  function sortedTargetPoints(points) {
+    if (points.length < 5) throw new Error("At least five samples are needed to compare a transit.");
+    points.sort((a, b) => a.time - b.time);
+    if (points.some((point, index) => index > 0 && point.time === points[index - 1].time)) {
+      throw new Error("Each sample needs a distinct time. Bin duplicate times first.");
+    }
+    if (!Number.isFinite(points.at(-1).time - points[0].time)) {
+      throw new Error("The target times span too large an interval.");
+    }
+    return points;
+  }
+
+  function parseTessTarget(lines) {
+    const unflagged = [];
+    let flagged = 0;
+    for (const [index, line] of lines.entries()) {
+      const fields = line.split(/\s+/).map(Number);
+      const [time, flux, fluxErr, quality] = fields;
+      if (fields.length !== 4 || !Number.isSafeInteger(quality) || quality < 0) {
+        throw new Error(`TESS data row ${index + 1} needs a valid quality flag and four columns.`);
+      }
+      if (quality !== 0) {
+        flagged += 1;
+        continue;
+      }
+      if (!fields.every(Number.isFinite) || fluxErr <= 0) {
+        throw new Error(`TESS data row ${index + 1} needs finite time and flux and a positive uncertainty.`);
+      }
+      unflagged.push({ time, flux, fluxErr });
+    }
+    const points = sortedTargetPoints(unflagged);
+    const smooth = smoothedTarget(points);
+    const deepest = smooth.reduce((best, point, i) => point.flux < smooth[best].flux ? i : best, 0);
+    const threshold = 1 - 0.1 * (1 - smooth[deepest].flux);
+    let first = deepest;
+    let last = deepest;
+    while (first > 0 && smooth[first].flux < threshold) first -= 1;
+    while (last < smooth.length - 1 && smooth[last].flux < threshold) last += 1;
+    if (first === deepest || last === deepest || smooth[first].flux < threshold || smooth[last].flux < threshold) {
+      throw new Error("The deepest TESS dip needs baseline on both sides.");
+    }
+    const start = points[first].time;
+    const end = points[last].time;
+    const pad = (end - start) / 2;
+    const window = sortedTargetPoints(points.filter(({ time }) => time >= start - pad && time <= end + pad));
+    const cadences = window.slice(1).map((point, i) => (point.time - window[i].time) * 1440).sort((a, b) => a - b);
+    const median = (cadences[Math.floor((cadences.length - 1) / 2)] + cadences[Math.floor(cadences.length / 2)]) / 2;
+    const roundedCadence = Math.round(median * 100) / 100;
+    return {
+      points: window,
+      midtime: start + (end - start) / 2,
+      exposure: roundedCadence <= 1440 ? roundedCadence : 0,
+      sourceInfo: `deepest dip · TBJD ${window[0].time.toFixed(5)}–${window.at(-1).time.toFixed(5)} · ${flagged} flagged rows skipped`
     };
   }
 
@@ -654,13 +807,17 @@
     return fields.map(field => field.trim().replace(/^"(.*)"$/, "$1").trim());
   }
 
-  function targetWindows(points) {
+  function smoothedTarget(points) {
     // A three-point median limits the effect of one noisy sample on the depth.
-    const smooth = points.map((point, i) => {
+    return points.map((point, i) => {
       if (i === 0 || i === points.length - 1) return point;
       const flux = [points[i - 1].flux, point.flux, points[i + 1].flux].sort((a, b) => a - b)[1];
       return { time: point.time, flux };
     });
+  }
+
+  function targetWindows(points) {
+    const smooth = smoothedTarget(points);
     const depth = smooth.reduce((maximum, point) => Math.max(maximum, 1 - point.flux), 0);
     if (depth <= 0 || !Number.isFinite(depth)) return {};
     const outerFlux = 1 - 0.1 * depth;
@@ -695,7 +852,7 @@
     compareInput.disabled = target !== null;
     if (target) {
       target.windows = targetWindows(target.points);
-      targetNodes.status.textContent = `${label} · ${target.points.length} samples`;
+      targetNodes.status.textContent = [label, `${target.points.length} samples`, target.sourceInfo].filter(Boolean).join(" · ");
       targetNodes.midtime.value = String(target.midtime);
       targetNodes.exposure.value = String(target.exposure);
       targetNodes.view.value = "full";
@@ -813,9 +970,10 @@
     const match = state.match;
     if (!match?.compatible) return;
     const project = serializeProject();
-    const { scale, width, u1, u2, b, speed, mirrored } = project.params;
+    const { scale, width, limbLaw, claret, u1, u2, b, speed, mirrored } = project.params;
+    const limb = limbLaw === "nonlinear" ? claret : [u1, u2];
     const key = JSON.stringify([
-      project.model, project.anchors, scale, width, u1, u2, b, speed, mirrored, match.midtime, match.exposure
+      project.model, project.anchors, scale, width, limbLaw, limb, b, speed, mirrored, match.midtime, match.exposure
     ]);
     if (state.candidates.some(candidate => candidate.key === key)) return;
     state.candidates.push({
@@ -889,10 +1047,10 @@
     ctx.fill();
 
     const disk = ctx.createRadialGradient(x, y, 0, x, y, radius);
-    const peak = Math.max(1, limbIntensity(0));
+    const peak = state.limbLaw === "nonlinear" ? state.claretPeak : Math.max(1, limbIntensity(0));
     for (let index = 0; index <= 24; index += 1) {
       const r = 1 - (1 - index / 24) ** 2;
-      const intensity = limbIntensity(Math.sqrt(1 - r * r)) / peak;
+      const intensity = Math.max(0, limbIntensity(Math.sqrt(1 - r * r))) / peak;
       const rgb = [255, 249, 198].map(value => Math.round(value * (0.10 + 0.90 * intensity)));
       disk.addColorStop(r, `rgb(${rgb.join(", ")})`);
     }
@@ -1292,12 +1450,11 @@
     modelLabel.textContent = state.modelName;
     scaleValue.textContent = state.scale.toFixed(2);
     widthValue.textContent = state.width.toFixed(2);
-    statsLabel.textContent = `Equivalent Rp/R* ${state.equivalentRadius.toFixed(3)} · u1 ${state.u1.toFixed(2)} · u2 ${state.u2.toFixed(2)} · y/R* ${trajectoryY().toFixed(2)}`;
-    const clipped = state.u1 + state.u2 > 1 + 1e-12;
-    const limbBrightened = state.u1 + 2 * state.u2 < -1e-12;
-    limbNote.textContent = clipped ? "Intensity reaches zero inside the stellar limb for these coefficients."
-      : limbBrightened ? "These coefficients brighten the outer limb."
-      : `Limb intensity is ${(100 * limbIntensity(0)).toFixed(0)}% of the center.`;
+    speedValue.textContent = state.speed.toFixed(2);
+    const limb = state.limbLaw === "nonlinear" ? "Claret nonlinear"
+      : `u1 ${state.u1.toFixed(2)} · u2 ${state.u2.toFixed(2)}`;
+    statsLabel.textContent = `Equivalent Rp/R* ${state.equivalentRadius.toFixed(3)} · ${limb} · y/R* ${trajectoryY().toFixed(2)}`;
+    updateLimbNote();
     anchorLabel.textContent = `Anchors ${anchorCount}`;
     if (customGuideCount) {
       customGuideCount.textContent = state.model !== "custom"
@@ -1325,6 +1482,29 @@
     updateTargetReadouts();
   }
 
+  function updateLimbNote() {
+    const nonlinear = state.limbLaw === "nonlinear";
+    if (nonlinear && claretInputs.some(input => input.getAttribute("aria-invalid") === "true")) {
+      limbNote.textContent = "Enter four finite coefficients that give nonnegative intensity across the disk. The curve uses the last valid values.";
+    } else if (!nonlinear && state.u1 + state.u2 > 1 + 1e-12) {
+      limbNote.textContent = "Intensity reaches zero inside the stellar limb for these coefficients.";
+    } else if (!nonlinear && state.u1 + 2 * state.u2 < -1e-12) {
+      limbNote.textContent = "These coefficients brighten the outer limb.";
+    } else {
+      limbNote.textContent = `Limb intensity is ${(100 * limbIntensity(0)).toFixed(0)}% of the center.`;
+    }
+  }
+
+  function syncLimbFields() {
+    limbLawInput.value = state.limbLaw;
+    const nonlinear = state.limbLaw === "nonlinear";
+    for (const field of limbFields) field.hidden = field.hasAttribute("data-limb-nonlinear") !== nonlinear;
+    for (const [index, input] of claretInputs.entries()) {
+      input.value = String(state.claret[index]);
+      input.removeAttribute("aria-invalid");
+    }
+  }
+
   function addCustomAnchor(event) {
     if (state.model !== "custom") return;
     const rect = stageCanvas.getBoundingClientRect();
@@ -1350,7 +1530,7 @@
 
   function serializeProject() {
     return {
-      version: 3,
+      version: 4,
       mission: "tarang",
       quarter: 666,
       model: state.model,
@@ -1361,6 +1541,8 @@
         width: state.width,
         u1: state.u1,
         u2: state.u2,
+        limbLaw: state.limbLaw,
+        claret: state.claret,
         b: state.b,
         mirrored: state.mirrored,
         speed: state.speed,
@@ -1429,6 +1611,9 @@
   }
 
   function buildCsv(rows) {
+    const limb = state.limbLaw === "nonlinear"
+      ? `nonlinear ${state.claret.map((value, i) => `a${i + 1}=${value}`).join(" ")}`
+      : `quadratic u1=${state.u1.toFixed(4)} u2=${state.u2.toFixed(4)}`;
     const headerLines = [
       "# Bezier Transit Simulator light curve (Project Tarang)",
       `# generated: ${new Date().toISOString()}`,
@@ -1440,7 +1625,7 @@
       `# rp_over_rstar_geometric: ${state.equivalentRadius.toFixed(6)}`,
       `# rp_over_rstar_fitted_circle: ${state.fit ? state.fit.p.toFixed(6) : "n/a"}`,
       `# impact_parameter_fitted: ${state.fit ? state.fit.b.toFixed(4) : "n/a"}`,
-      `# limb_darkening: quadratic u1=${state.u1.toFixed(4)} u2=${state.u2.toFixed(4)}`,
+      `# limb_darkening: ${limb}`,
       `# impact_parameter_b: ${state.b.toFixed(4)}`,
       `# chord_y_rstar: ${trajectoryY().toFixed(4)}`,
       `# mirrored_silhouette: ${state.mirrored}`,
@@ -1488,6 +1673,13 @@
     if (typeof params !== "object" || Array.isArray(params)) {
       throw new Error("Expected a settings object.");
     }
+    const limbLaw = params.limbLaw ?? "quadratic";
+    if (limbLaw !== "quadratic" && limbLaw !== "nonlinear") {
+      throw new Error("Unknown limb-darkening law.");
+    }
+    const claret = params.claret ?? defaultClaret;
+    const peak = claretPeak(claret);
+    if (peak === null) throw new Error("Invalid Claret coefficients. The intensity must be nonnegative across the disk.");
     let anchors = [];
     if ((model === "custom" || model === "random") && data.anchors !== undefined) {
       if (!Array.isArray(data.anchors)) throw new Error("Expected a list of anchors.");
@@ -1528,6 +1720,10 @@
     restoreOption(gapSelect, params.gapStyle);
     state.cadenceSec = Number(cadenceInput.value);
     state.gapStyle = gapSelect.value;
+    state.limbLaw = limbLaw;
+    state.claret = claret;
+    state.claretPeak = peak;
+    syncLimbFields();
 
     if (model === "custom") state.customAnchors = anchors;
     setModel(model, model === "random" && anchors.length >= 3 ? anchors : undefined);
@@ -1559,10 +1755,10 @@
     const id = ++latestTargetImport;
     targetNodes.file.value = "";
     try {
-      if (file.size > 2_000_000) throw new Error("Use a single-transit CSV under 2 MB.");
+      if (file.size > 2_000_000) throw new Error("Use a target file under 2 MB.");
       const source = await file.text();
       if (id !== latestTargetImport) return;
-      setTarget(parseTargetCsv(source), file.name);
+      setTarget(parseTarget(source), file.name);
     } catch (error) {
       if (id === latestTargetImport) targetNodes.status.textContent = `Could not load target. ${error.message}`;
     }
@@ -1632,6 +1828,27 @@
     state.u2 = Number(u2Input.value);
     invalidateCurve();
   });
+
+  limbLawInput.addEventListener("change", () => {
+    state.limbLaw = limbLawInput.value;
+    syncLimbFields();
+    invalidateCurve();
+  });
+
+  for (const input of claretInputs) {
+    input.addEventListener("input", () => {
+      const coefficients = claretInputs.map(field => field.valueAsNumber);
+      const peak = claretPeak(coefficients);
+      for (const field of claretInputs) field.setAttribute("aria-invalid", String(peak === null));
+      if (peak === null) {
+        updateLimbNote();
+        return;
+      }
+      state.claret = coefficients;
+      state.claretPeak = peak;
+      invalidateCurve();
+    });
+  }
 
   bInput.addEventListener("input", () => {
     state.b = Number(bInput.value);

@@ -2109,6 +2109,10 @@ h1 {
   background: rgba(244, 240, 230, 0.04);
 }
 
+.bezier-slider-grid label[hidden] {
+  display: none;
+}
+
 .bezier-slider-grid input[type="range"] {
   width: 100%;
   accent-color: var(--green);
@@ -2200,7 +2204,7 @@ h1 {
   cursor: default;
 }
 
-.bezier-scale-label {
+.bezier-slider-grid .bezier-scale-label {
   display: flex;
   justify-content: space-between;
   gap: 8px;

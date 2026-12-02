@@ -87,20 +87,46 @@
             <input type="range" min="0.45" max="1.15" step="0.01" value="0.55" data-bezier-scale>
           </label>
           <label>
+            <span>Limb darkening law</span>
+            <select data-bezier-limb-law aria-describedby="bezier-limb-note">
+              <option value="quadratic">Quadratic (2 coefficients)</option>
+              <option value="nonlinear">Claret nonlinear (4 coefficients)</option>
+            </select>
+          </label>
+          <label data-limb-quadratic>
             <span>Limb darkening u1</span>
             <input type="range" min="0" max="2" step="0.01" value="0.48" data-bezier-u1 aria-describedby="bezier-limb-note">
           </label>
-          <label>
+          <label data-limb-quadratic>
             <span>Limb darkening u2</span>
             <input type="range" min="-1" max="1" step="0.01" value="0.1" data-bezier-u2 aria-describedby="bezier-limb-note">
+          </label>
+          <label data-limb-nonlinear hidden>
+            <span>a1 (μ<sup>1/2</sup>)</span>
+            <input type="number" step="any" value="0" data-limb-coefficient aria-describedby="bezier-limb-note">
+          </label>
+          <label data-limb-nonlinear hidden>
+            <span>a2 (μ)</span>
+            <input type="number" step="any" value="0.68" data-limb-coefficient aria-describedby="bezier-limb-note">
+          </label>
+          <label data-limb-nonlinear hidden>
+            <span>a3 (μ<sup>3/2</sup>)</span>
+            <input type="number" step="any" value="0" data-limb-coefficient aria-describedby="bezier-limb-note">
+          </label>
+          <label data-limb-nonlinear hidden>
+            <span>a4 (μ<sup>2</sup>)</span>
+            <input type="number" step="any" value="-0.1" data-limb-coefficient aria-describedby="bezier-limb-note">
           </label>
           <label>
             <span>Impact parameter b</span>
             <input type="range" min="0" max="0.95" step="0.01" value="0.25" data-bezier-b>
           </label>
           <label>
-            <span>Relative transit speed</span>
-            <input type="range" min="0.35" max="1.8" step="0.01" value="0.82" data-bezier-speed>
+            <span class="bezier-scale-label">
+              <span>Relative transit speed</span>
+              <span data-bezier-speed-value aria-hidden="true">0.82</span>
+            </span>
+            <input type="range" min="0.03" max="1.8" step="0.01" value="0.82" data-bezier-speed>
           </label>
           <label>
             <span class="bezier-scale-label">
@@ -154,14 +180,17 @@
       <section class="bezier-target" aria-labelledby="bezier-target-heading">
         <h2 id="bezier-target-heading">Match a light curve</h2>
         <div class="bezier-export-actions">
-          <button class="button button-secondary" type="button" data-bezier-target-load>Load target CSV</button>
-          <input type="file" accept=".csv,text/csv" data-bezier-target-file hidden>
+          <button class="button button-secondary" type="button" data-bezier-target-load>Load target (CSV or TESS DAT)</button>
+          <input type="file" accept=".csv,.dat,text/csv,text/plain" data-bezier-target-file hidden>
           <button class="button button-secondary" type="button" data-bezier-target-capture>Use current curve as target</button>
           <button class="button button-secondary" type="button" data-bezier-target-clear hidden>Clear target</button>
         </div>
         <p class="bezier-target-help">
-          Use one normalized transit with baseline on both sides. CSV columns are <code>time</code> in relative or absolute days,
-          <code>flux</code>, and optional <code>flux_err</code>. Select Custom Anchors to draw a candidate.
+          Use a normalized single-transit CSV with baseline on both sides and columns <code>time</code> in days,
+          <code>flux</code>, and optional <code>flux_err</code>. You can also load a whitespace-delimited
+          TESS file with <code>TBJD normflux error quality</code>.
+          TESS import selects the deepest dip and uses the median cadence as the initial exposure.
+          Select Custom Anchors to draw a candidate.
         </p>
         <p class="bezier-target-help" role="status" data-bezier-target-status></p>
         <div class="bezier-target-details" data-bezier-target-details hidden>
