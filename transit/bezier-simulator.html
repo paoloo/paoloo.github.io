@@ -35,14 +35,11 @@
     <main id="main" class="bezier-simulator" data-bezier-simulator>
       <section class="bezier-topline">
         <div>
-          <p class="eyebrow">Supersampled Bezier shadow engine</p>
           <h1>Bezier Transit Simulator</h1>
           <p>
-            A browser-native demonstration inspired by the EightBitTransit shadow-imaging formalism:
-            rasterize an irregular Bezier structure on a grid with fractional coverage at its edges,
-            slide the occulter along an arbitrary impact-parameter chord across a quadratic limb-darkened
-            stellar disk, and integrate the resulting light curve at finite cadence — then export a
-            light curve ready for the Python <code>lightkurve</code> package. No server required.
+            Draw a silhouette, simulate its transit across a limb-darkened star, and test which shapes
+            can reproduce a reference light curve. Export simulated observations as a CSV for Python
+            <code>lightkurve</code>.
           </p>
         </div>
         <div class="bezier-status" aria-live="polite">
@@ -91,19 +88,26 @@
           </label>
           <label>
             <span>Limb darkening u1</span>
-            <input type="range" min="0" max="0.9" step="0.01" value="0.48" data-bezier-u1>
+            <input type="range" min="0" max="2" step="0.01" value="0.48" data-bezier-u1 aria-describedby="bezier-limb-note">
           </label>
           <label>
             <span>Limb darkening u2</span>
-            <input type="range" min="-0.3" max="0.45" step="0.01" value="0.1" data-bezier-u2>
+            <input type="range" min="-1" max="1" step="0.01" value="0.1" data-bezier-u2 aria-describedby="bezier-limb-note">
           </label>
           <label>
             <span>Impact parameter b</span>
             <input type="range" min="0" max="0.95" step="0.01" value="0.25" data-bezier-b>
           </label>
           <label>
-            <span>Transit speed</span>
+            <span>Relative transit speed</span>
             <input type="range" min="0.35" max="1.8" step="0.01" value="0.82" data-bezier-speed>
+          </label>
+          <label>
+            <span class="bezier-scale-label">
+              <span>Width multiplier</span>
+              <span data-bezier-width-value aria-hidden="true">1.00</span>
+            </span>
+            <input type="range" min="0.5" max="2" step="0.01" value="1" data-bezier-width>
           </label>
           <label>
             <span>Noise (ppm)</span>
@@ -132,6 +136,7 @@
             <span>Circle comparison</span>
           </label>
         </div>
+        <small class="bezier-limb-note" id="bezier-limb-note" data-bezier-limb-note></small>
 
         <div class="bezier-custom-guide" data-custom-guide hidden>
           <div>
@@ -146,12 +151,75 @@
         </div>
       </section>
 
+      <section class="bezier-target" aria-labelledby="bezier-target-heading">
+        <h2 id="bezier-target-heading">Match a light curve</h2>
+        <div class="bezier-export-actions">
+          <button class="button button-secondary" type="button" data-bezier-target-load>Load target CSV</button>
+          <input type="file" accept=".csv,text/csv" data-bezier-target-file hidden>
+          <button class="button button-secondary" type="button" data-bezier-target-capture>Use current curve as target</button>
+          <button class="button button-secondary" type="button" data-bezier-target-clear hidden>Clear target</button>
+        </div>
+        <p class="bezier-target-help">
+          Use one normalized transit with baseline on both sides. CSV columns are <code>time</code> in relative or absolute days,
+          <code>flux</code>, and optional <code>flux_err</code>. Select Custom Anchors to draw a candidate.
+        </p>
+        <p class="bezier-target-help" role="status" data-bezier-target-status></p>
+        <div class="bezier-target-details" data-bezier-target-details hidden>
+          <div class="bezier-slider-grid">
+            <label>
+              <span>Target midtime (days)</span>
+              <input type="number" step="any" value="0" data-bezier-target-midtime>
+            </label>
+            <label>
+              <span>Target exposure (min)</span>
+              <input type="number" min="0" max="1440" step="any" value="0" data-bezier-target-exposure>
+            </label>
+            <label>
+              <span>RMS tolerance (ppm)</span>
+              <input type="number" min="1" step="1" value="300" data-bezier-target-tolerance>
+            </label>
+            <label>
+              <span>Plot window</span>
+              <select data-bezier-target-view>
+                <option value="full">Full transit</option>
+                <option value="ingress">Ingress</option>
+                <option value="egress">Egress</option>
+              </select>
+            </label>
+          </div>
+          <dl class="bezier-summary">
+            <div><dt>All samples RMS</dt><dd data-target-rms>—</dd></div>
+            <div><dt>Transit RMS</dt><dd data-target-transit>—</dd></div>
+            <div><dt>Ingress RMS</dt><dd data-target-ingress>—</dd></div>
+            <div><dt>Egress RMS</dt><dd data-target-egress>—</dd></div>
+            <div data-target-chi-row hidden><dt>χ² / sample</dt><dd data-target-chi>—</dd></div>
+          </dl>
+          <p class="bezier-target-help">Ingress and egress use the target’s 10–90% depth crossings.
+            A match requires all four RMS values to meet the tolerance.</p>
+          <p class="bezier-target-match" data-bezier-target-match></p>
+          <div class="bezier-export-actions">
+            <button class="button button-secondary" type="button" data-bezier-target-mirror>Mirror shape and chord</button>
+            <button class="button button-secondary" type="button" data-bezier-target-save>Keep compatible shape</button>
+          </div>
+          <details class="bezier-usage">
+            <summary>Why different shapes can match</summary>
+            <p class="bezier-degeneracy-note">
+              Mirroring the shape and chord across the stellar equator preserves the curve exactly for a
+              radially symmetric star. Width and speed can also compensate for each other. Moving material
+              along the stellar limb can preserve the timing of flux changes, with limb darkening affecting
+              how much light is blocked. Test each candidate against the same target and tolerance.
+            </p>
+          </details>
+          <ul class="bezier-target-candidates" aria-label="Compatible shapes kept this session" data-bezier-target-candidates hidden></ul>
+        </div>
+      </section>
+
       <section class="bezier-workspace" aria-label="Bezier transit simulator">
         <article class="bezier-panel bezier-stage-panel">
           <div class="bezier-panel-header">
             <div>
               <span>2D occultation plane</span>
-              <strong data-bezier-stage-title>Raster shadow across stellar disk</strong>
+              <strong data-bezier-stage-title>Shadow across stellar disk</strong>
             </div>
             <small data-bezier-anchor-count>Anchors 0</small>
           </div>
@@ -166,7 +234,7 @@
           <div class="bezier-panel-header">
             <div>
               <span>Relative flux</span>
-              <strong>Light curve and fitted-circle residual</strong>
+              <strong data-bezier-curve-title>Light curve and fitted-circle residual</strong>
             </div>
             <small data-bezier-depth title="Depth of the instantaneous model before cadence averaging">Depth 0 ppt</small>
           </div>
@@ -246,15 +314,17 @@ lc.scatter()</pre>
           <div><dt>Export points</dt><dd data-sum-points>—</dd></div>
           <div><dt>Depth</dt><dd data-sum-depth>—</dd></div>
           <div><dt>Geometric Rp/R*</dt><dd data-sum-rp>—</dd></div>
-          <div><dt>Fitted circle Rp/R*</dt><dd data-sum-fit-rp>—</dd></div>
-          <div><dt>Fitted b</dt><dd data-sum-fit-b>—</dd></div>
-          <div><dt>Residual RMS</dt><dd data-sum-rms>—</dd></div>
+          <div><dt title="Circle fitted to the simulated shape curve">Fitted circle Rp/R*</dt><dd data-sum-fit-rp>—</dd></div>
+          <div><dt title="Circle fitted to the simulated shape curve">Fitted b</dt><dd data-sum-fit-b>—</dd></div>
+          <div><dt title="Difference between the fitted circle and the simulated shape curve">Circle residual RMS</dt><dd data-sum-rms>—</dd></div>
         </dl>
       </section>
     </main>
 
     <footer class="site-footer">
       <span>Project Tarang</span>
+      <a href="https://github.com/gajjarv/EightBitTransit_closedshape">EightBitTransit closed-shape model</a>
+      <a href="https://arxiv.org/abs/1812.01618">Shadow imaging paper</a>
       <a href="https://technosurveys.com/megaminer.html">MegaMiner</a>
       <a href="https://technosurveys.com/analysis-progress.html">Analysis progress</a>
       <a href="https://technosurveys.com/index.html#spectra">Spectral archives</a>

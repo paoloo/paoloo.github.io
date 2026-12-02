@@ -1,7 +1,6 @@
 /**
- * Integrate a fractional-coverage Bezier mask over a limb-darkened stellar
- * disk. Sample the resulting transit at the requested cadence, optionally
- * averaging over each exposure and adding seeded Gaussian noise.
+ * Integrate horizontal slices of a Bezier silhouette over a limb-darkened
+ * stellar disk. Sample the light curve at the requested cadence and exposure.
  */
 (function () {
   const root = document.querySelector("[data-bezier-simulator]");
@@ -9,13 +8,13 @@
 
   const TAU = Math.PI * 2;
   const SECONDS_PER_DAY = 86400;
-  const MASK_SIZE = 192;          // fractional-coverage raster of the occulter
-  const CURVE_SAMPLES = 560;      // model resolution along the chord
-  const SUPER_FACTOR = 6;         // sub-exposure oversampling for finite exposure
+  const MASK_ROWS = 512;          // vertical quadrature across two mask-coordinate units
+  const CURVE_SAMPLES = 1121;     // includes the center of the time window
   const BJD_OFFSET = 2459500.0;   // arbitrary but documented epoch for exported times
 
   const stageCanvas = root.querySelector("[data-bezier-stage]");
   const curveCanvas = root.querySelector("[data-bezier-curve]");
+  const curveTitle = root.querySelector("[data-bezier-curve-title]");
   const modelLabel = root.querySelector("[data-bezier-model]");
   const statsLabel = root.querySelector("[data-bezier-stats]");
   const anchorLabel = root.querySelector("[data-bezier-anchor-count]");
@@ -29,8 +28,11 @@
   const playButton = root.querySelector("[data-bezier-play]");
   const scaleInput = root.querySelector("[data-bezier-scale]");
   const scaleValue = root.querySelector("[data-bezier-scale-value]");
+  const widthInput = root.querySelector("[data-bezier-width]");
+  const widthValue = root.querySelector("[data-bezier-width-value]");
   const u1Input = root.querySelector("[data-bezier-u1]");
   const u2Input = root.querySelector("[data-bezier-u2]");
+  const limbNote = root.querySelector("[data-bezier-limb-note]");
   const bInput = root.querySelector("[data-bezier-b]");
   const speedInput = root.querySelector("[data-bezier-speed]");
   const noiseInput = root.querySelector("[data-bezier-noise]");
@@ -48,6 +50,13 @@
   const importButton = root.querySelector("[data-bezier-import]");
   const importFileInput = root.querySelector("[data-bezier-import-file]");
   const importStatus = root.querySelector("[data-bezier-import-status]");
+  const targetNodes = Object.fromEntries([
+    "load", "file", "capture", "clear", "status", "details", "midtime", "exposure", "tolerance",
+    "view", "match", "mirror", "save", "candidates"
+  ].map(name => [name, root.querySelector(`[data-bezier-target-${name}]`)]));
+  const targetReadouts = Object.fromEntries([
+    "rms", "transit", "ingress", "egress", "chi", "chi-row"
+  ].map(name => [name, root.querySelector(`[data-target-${name}]`)]));
   const sumNodes = {
     duration: root.querySelector("[data-sum-duration]"),
     cadence: root.querySelector("[data-sum-cadence]"),
@@ -65,13 +74,16 @@
     anchors: [],
     customAnchors: [],
     boundaries: [],
-    maskPixels: [],               // {x, y, area} fractional opaque area per cell
+    maskRows: [],
     maskArea: 0,
+    maskHalfWidth: 0,
     totalStellarFlux: 0,
     scale: Number(scaleInput.value),
+    width: Number(widthInput.value),
     u1: Number(u1Input.value),
     u2: Number(u2Input.value),
     b: Number(bInput.value),
+    mirrored: false,
     speed: Number(speedInput.value),
     noisePpm: Number(noiseInput.value),
     cadenceSec: Number(cadenceInput.value),
@@ -84,11 +96,15 @@
     compareCircle: compareInput.checked,
     equivalentRadius: 0,
     curve: [],
+    curveIntegral: [],
     observedCurve: [],
     circleCurve: [],
     residuals: [],
     depthPpt: 0,
     fit: null,
+    target: null,
+    match: null,
+    candidates: [],
     phase: 0,
     playing: true,
     maskDirty: true,
@@ -116,9 +132,16 @@
     };
   }
 
-  /* Quadratic limb darkening, clipped at zero for the full slider range. */
+  /* Preserve the clipped law for settings that used it in older projects. */
   function limbIntensity(mu) {
     return Math.max(0, 1 - state.u1 * (1 - mu) - state.u2 * (1 - mu) * (1 - mu));
+  }
+
+  function luminousRadius() {
+    const { u1, u2 } = state;
+    if (u1 + u2 <= 1) return 1;
+    const mu = 1 - 2 / (u1 + Math.sqrt(u1 * u1 + 4 * u2));
+    return Math.sqrt(1 - mu * mu);
   }
 
   function stellarFluxWithin(radius) {
@@ -231,104 +254,117 @@
     });
   }
 
-  function pointInPolygon(x, y, polygon) {
-    let inside = false;
-    for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i, i += 1) {
-      const pi = polygon[i];
-      const pj = polygon[j];
-      const intersects = (pi.y > y) !== (pj.y > y)
-        && x < ((pj.x - pi.x) * (y - pi.y)) / ((pj.y - pi.y) || 1e-7) + pi.x;
-      if (intersects) inside = !inside;
-    }
-    return inside;
-  }
-
-  function insideBoundaries(x, y) {
-    return state.boundaries.some(boundary => boundary.length >= 3 && pointInPolygon(x, y, boundary));
-  }
-
-  /*
-   * Fractional coverage in normalized mask coordinates. The center has half
-   * the weight and the four corners share the other half.
-   */
+  /* Intersect each polygon with a horizontal slice and union opaque spans. */
   function rebuildMask() {
-    state.maskPixels = [];
-    const cell = 2 / MASK_SIZE;
-    let minX = Infinity;
+    state.maskRows = [];
+    state.maskArea = 0;
+    state.maskHalfWidth = 0;
+    const step = 2 / MASK_ROWS;
     let minY = Infinity;
-    let maxX = -Infinity;
     let maxY = -Infinity;
     for (const boundary of state.boundaries) {
       for (const { x, y } of boundary) {
-        minX = Math.min(minX, x);
         minY = Math.min(minY, y);
-        maxX = Math.max(maxX, x);
         maxY = Math.max(maxY, y);
+        state.maskHalfWidth = Math.max(state.maskHalfWidth, Math.abs(x));
       }
     }
-    // Preserve grid spacing even when a Bezier segment extends past an anchor.
-    const firstRow = Math.floor((minY + 1) / cell);
-    const lastRow = Math.ceil((maxY + 1) / cell);
-    const firstCol = Math.floor((minX + 1) / cell);
-    const lastCol = Math.ceil((maxX + 1) / cell);
-    let filled = 0;
-    for (let row = firstRow; row < lastRow; row += 1) {
-      for (let col = firstCol; col < lastCol; col += 1) {
-        const x0 = -1 + col * cell;
-        const y0 = -1 + row * cell;
-        const x = x0 + cell / 2;
-        const y = y0 + cell / 2;
-        const cornersHit = Number(insideBoundaries(x0, y0))
-          + Number(insideBoundaries(x0 + cell, y0))
-          + Number(insideBoundaries(x0, y0 + cell))
-          + Number(insideBoundaries(x0 + cell, y0 + cell));
-        const cov = Number(insideBoundaries(x, y)) * 0.5 + cornersHit * 0.125;
-        if (cov === 0) continue;
-        state.maskPixels.push({ x, y, area: cov * cell * cell });
-        filled += cov;
+    for (let row = Math.floor(minY / step); row < Math.ceil(maxY / step); row += 1) {
+      const y = (row + 0.5) * step;
+      const intervals = [];
+      for (const boundary of state.boundaries) {
+        const crossings = [];
+        for (let i = 0, j = boundary.length - 1; i < boundary.length; j = i, i += 1) {
+          const a = boundary[j];
+          const b = boundary[i];
+          if ((a.y > y) !== (b.y > y)) crossings.push(lerp(a.x, b.x, (y - a.y) / (b.y - a.y)));
+        }
+        crossings.sort((a, b) => a - b);
+        for (let i = 0; i + 1 < crossings.length; i += 2) {
+          intervals.push([crossings[i], crossings[i + 1]]);
+        }
+      }
+      intervals.sort((a, b) => a[0] - b[0]);
+      const spans = [];
+      for (const [left, right] of intervals) {
+        const last = spans.at(-1);
+        if (last && left <= last[1]) last[1] = Math.max(last[1], right);
+        else spans.push([left, right]);
+      }
+      if (spans.length) {
+        state.maskRows.push({ y, spans });
+        for (const [left, right] of spans) state.maskArea += (right - left) * step;
       }
     }
-    state.maskArea = filled * cell * cell;
     state.maskDirty = false;
   }
 
-  /* Trajectory: straight chord at impact parameter b (y = -b, in stellar radii). */
+  /* Trajectory: straight chord at signed height y, in stellar radii. */
   function trajectoryY() {
-    return -state.b;
+    return state.mirrored ? state.b : -state.b;
   }
 
   function trajectoryX(phase) {
-    const edge = 1.34 + state.scale * 1.35;
+    const edge = trajectoryEdge();
     return lerp(-edge, edge, phase);
+  }
+
+  function defaultTrajectoryEdge() {
+    return 1.34 + state.scale * 1.35;
+  }
+
+  function trajectoryEdge() {
+    return Math.max(defaultTrajectoryEdge(), 1.1 + state.maskHalfWidth * state.scale * state.width);
   }
 
   /* Phase 0..1 spans the full sampling window, including out-of-transit flux. */
   function transitWindowDays() {
-    return 0.25 / state.speed;
+    return 0.25 / state.speed * (trajectoryEdge() / defaultTrajectoryEdge());
   }
 
   function phaseToTime(phase) {
     return (phase - 0.5) * transitWindowDays();
   }
 
-  /*
-   * Flux at occulter center x (stellar radii). Midpoint-rule integral of the
-   * local limb-darkened intensity over the occulter's fractional-coverage
-   * cells. Convert the integrated mask area to squared stellar radii.
-   */
-  function fluxAt(centerX) {
-    if (state.maskArea <= 0) return 1;
+  function makeFluxModel() {
+    const { scale, u1, u2 } = state;
+    const horizontalScale = scale * state.width;
+    const radiusSquared = luminousRadius() ** 2;
     const y0 = trajectoryY();
-    const scale = state.scale;
-    let blocked = 0;
-    for (const pixel of state.maskPixels) {
-      const x = centerX + pixel.x * scale;
-      const y = y0 + pixel.y * scale;
-      const r2 = x * x + y * y;
-      if (r2 >= 1) continue;
-      blocked += limbIntensity(Math.sqrt(1 - r2)) * pixel.area;
+    const orientation = state.mirrored ? -1 : 1;
+    const rows = [];
+    for (const { y, spans } of state.maskRows) {
+      const ySquared = (y0 + orientation * y * scale) ** 2;
+      if (ySquared >= radiusSquared) continue;
+      const hSquared = 1 - ySquared;
+      const h = Math.sqrt(hSquared);
+      const limbX = Math.sqrt(radiusSquared - ySquared);
+      rows.push({ hSquared, h, limbX, spans: spans.map(([a, b]) => [a * horizontalScale, b * horizontalScale]) });
     }
-    return clamp(1 - blocked * scale ** 2 / state.totalStellarFlux, 0, 1);
+    const constant = 1 - u1 - u2;
+    const muCoefficient = u1 + 2 * u2;
+    const weight = 2 * scale / MASK_ROWS / state.totalStellarFlux;
+    return centerX => {
+      let blocked = 0;
+      for (const { hSquared, h, limbX, spans } of rows) {
+        for (const [a, b] of spans) {
+          const left = Math.max(-limbX, centerX + a);
+          const right = Math.min(limbX, centerX + b);
+          if (left >= right) continue;
+          // At fixed y, I is a polynomial in mu = sqrt(h² - x²).
+          // Integrate over the clipped span, including a partial stellar-limb crossing.
+          const width = right - left;
+          blocked += width * (constant - u2 * (hSquared - (right ** 2 + right * left + left ** 2) / 3));
+          if (muCoefficient !== 0) {
+            const leftMu = Math.sqrt(Math.max(0, hSquared - left ** 2));
+            const rightMu = Math.sqrt(Math.max(0, hSquared - right ** 2));
+            const arc = Math.asin(clamp(right / h, -1, 1)) - Math.asin(clamp(left / h, -1, 1));
+            blocked += muCoefficient * (right * rightMu - left * leftMu + hSquared * arc) / 2;
+          }
+        }
+      }
+      return clamp(1 - blocked * weight, 0, 1);
+    };
   }
 
   /*
@@ -435,14 +471,22 @@
     return lerp(state.curve[left].flux, state.curve[left + 1].flux, index - left);
   }
 
+  // Integrate the linearly interpolated flux deficit, zero outside the window.
+  function deficitIntegral(phase) {
+    if (phase <= 0) return 0;
+    if (phase >= 1) return state.curveIntegral.at(-1);
+    const index = phase * (state.curve.length - 1);
+    const left = Math.floor(index);
+    const width = (index - left) / (state.curve.length - 1);
+    return state.curveIntegral[left] + width * (1 - (state.curve[left].flux + fluxAtPhase(phase)) / 2);
+  }
+
   function exposureModelAt(phase, width) {
-    if (width === 0) return fluxAtPhase(phase);
+    if (width < Number.EPSILON * 64) return fluxAtPhase(phase);
     if (phase <= -width / 2 || phase >= 1 + width / 2) return 1;
-    let sum = 0;
-    for (let sub = 0; sub < SUPER_FACTOR; sub += 1) {
-      sum += fluxAtPhase(phase + ((sub + 0.5) / SUPER_FACTOR - 0.5) * width);
-    }
-    return sum / SUPER_FACTOR;
+    const left = deficitIntegral(phase - width / 2);
+    const right = deficitIntegral(phase + width / 2);
+    return clamp(1 - (right - left) / width, 0, 1);
   }
 
   function makeObserver(seed) {
@@ -509,13 +553,19 @@
   function recomputeCurve() {
     if (state.maskDirty) rebuildMask();
     state.totalStellarFlux = stellarFluxWithin(1);
-    state.equivalentRadius = Math.sqrt(state.maskArea / Math.PI) * state.scale;
+    state.equivalentRadius = Math.sqrt(state.width * state.maskArea / Math.PI) * state.scale;
+    const fluxAt = makeFluxModel();
     state.curve = [];
+    state.curveIntegral = [0];
     let minFlux = 1;
     for (let index = 0; index < CURVE_SAMPLES; index += 1) {
       const phase = index / (CURVE_SAMPLES - 1);
       const centerX = trajectoryX(phase);
       const flux = fluxAt(centerX);
+      if (index > 0) {
+        const meanDeficit = 1 - (state.curve[index - 1].flux + flux) / 2;
+        state.curveIntegral.push(state.curveIntegral[index - 1] + meanDeficit / (CURVE_SAMPLES - 1));
+      }
       state.curve.push({ phase, flux });
       minFlux = Math.min(minFlux, flux);
     }
@@ -541,8 +591,261 @@
     if (!state.dirty) return;
     if (state.curveDirty) recomputeCurve();
     buildObservedCurve();
+    state.match = state.target && compareTarget();
     state.dirty = false;
     updateReadouts();
+  }
+
+  function parseTargetCsv(source) {
+    const metadata = new Map();
+    const lines = source.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+    const data = lines.filter(line => {
+      if (!line.startsWith("#")) return true;
+      const field = line.match(/^#\s*(\w+):\s*(.*)$/);
+      if (field) metadata.set(field[1], field[2]);
+      return false;
+    });
+    if (metadata.get("repeat_transits") === "true") {
+      throw new Error("Fold the light curve and export one transit window first.");
+    }
+    const header = csvFields(data.shift() ?? "").map(field => field.toLowerCase());
+    const timeIndex = header.indexOf("time");
+    const fluxIndex = header.indexOf("flux");
+    const errorIndex = header.indexOf("flux_err");
+    if (timeIndex < 0 || fluxIndex < 0) throw new Error("The CSV must have time and flux columns.");
+
+    const points = data.map((line, index) => {
+      const fields = csvFields(line);
+      const numberAt = column => fields[column] ? Number(fields[column]) : NaN;
+      const time = numberAt(timeIndex);
+      const flux = numberAt(fluxIndex);
+      if (!Number.isFinite(time) || !Number.isFinite(flux)) {
+        throw new Error(`Data row ${index + 1} needs finite time and flux values.`);
+      }
+      return { time, flux, fluxErr: numberAt(errorIndex) };
+    }).sort((a, b) => a.time - b.time);
+    if (points.length < 5) throw new Error("At least five samples are needed to compare a transit.");
+    if (points.some((point, index) => index > 0 && point.time === points[index - 1].time)) {
+      throw new Error("Each sample needs a distinct time. Bin duplicate times first.");
+    }
+    const span = points.at(-1).time - points[0].time;
+    if (!Number.isFinite(span)) throw new Error("The target times span too large an interval.");
+    const exposure = Number(metadata.get("cadence_sec")) / 60;
+    return {
+      points,
+      midtime: points[0].time + span / 2,
+      exposure: metadata.get("finite_exposure") === "true" && exposure > 0 && exposure <= 1440 ? exposure : 0
+    };
+  }
+
+  function csvFields(line) {
+    const fields = [];
+    let start = 0;
+    let quoted = false;
+    for (let i = 0; i < line.length; i += 1) {
+      if (line[i] === '"') quoted = !quoted;
+      if (line[i] === "," && !quoted) {
+        fields.push(line.slice(start, i));
+        start = i + 1;
+      }
+    }
+    if (quoted) throw new Error("A quoted CSV field is missing its closing quote.");
+    fields.push(line.slice(start));
+    return fields.map(field => field.trim().replace(/^"(.*)"$/, "$1").trim());
+  }
+
+  function targetWindows(points) {
+    // A three-point median limits the effect of one noisy sample on the depth.
+    const smooth = points.map((point, i) => {
+      if (i === 0 || i === points.length - 1) return point;
+      const flux = [points[i - 1].flux, point.flux, points[i + 1].flux].sort((a, b) => a - b)[1];
+      return { time: point.time, flux };
+    });
+    const depth = smooth.reduce((maximum, point) => Math.max(maximum, 1 - point.flux), 0);
+    if (depth <= 0 || !Number.isFinite(depth)) return {};
+    const outerFlux = 1 - 0.1 * depth;
+    const innerFlux = 1 - 0.9 * depth;
+    function findCrossing(level, samples) {
+      for (let i = 1; i < samples.length; i += 1) {
+        const a = samples[i - 1];
+        const b = samples[i];
+        if (a.flux >= level && b.flux < level) {
+          return lerp(a.time, b.time, (level - a.flux) / (b.flux - a.flux));
+        }
+      }
+      return NaN;
+    }
+    const reverse = smooth.slice().reverse();
+    const first = findCrossing(outerFlux, smooth);
+    const second = findCrossing(innerFlux, smooth);
+    const third = findCrossing(innerFlux, reverse);
+    const fourth = findCrossing(outerFlux, reverse);
+    // Both baselines must be present to establish the outer contacts.
+    if (smooth[0].flux < outerFlux || smooth.at(-1).flux < outerFlux
+        || !(first < second && second <= third && third < fourth)) return {};
+    return { transit: [first, fourth], ingress: [first, second], egress: [third, fourth] };
+  }
+
+  function setTarget(target, label) {
+    state.target = target;
+    state.candidates = [];
+    renderCandidates();
+    targetNodes.details.hidden = target === null;
+    targetNodes.clear.hidden = target === null;
+    compareInput.disabled = target !== null;
+    if (target) {
+      target.windows = targetWindows(target.points);
+      targetNodes.status.textContent = `${label} · ${target.points.length} samples`;
+      targetNodes.midtime.value = String(target.midtime);
+      targetNodes.exposure.value = String(target.exposure);
+      targetNodes.view.value = "full";
+    } else {
+      targetNodes.status.textContent = "";
+    }
+    invalidateObservations();
+  }
+
+  function compareTarget() {
+    const { points, windows } = state.target;
+    const midtime = targetNodes.midtime.valueAsNumber;
+    const exposure = targetNodes.exposure.valueAsNumber;
+    const tolerance = targetNodes.tolerance.valueAsNumber;
+    if (![targetNodes.midtime, targetNodes.exposure, targetNodes.tolerance].every(input =>
+      Number.isFinite(input.valueAsNumber) && input.validity.valid
+    )) return null;
+    const windowDays = transitWindowDays();
+    const width = exposure / 1440 / windowDays;
+    const modelAt = time => exposureModelAt(0.5 + (time - midtime) / windowDays, width);
+    const samples = points.map(point => ({ ...point, value: modelAt(point.time) - point.flux }));
+    const metrics = {};
+    for (const [name, bounds] of Object.entries({ rms: [-Infinity, Infinity], ...windows })) {
+      let count = 0;
+      let sum = 0;
+      for (const { time, value } of samples) {
+        if (time < bounds[0] || time > bounds[1]) continue;
+        count += 1;
+        sum += value ** 2;
+      }
+      metrics[name] = { count, rms: count ? 1e6 * Math.sqrt(sum / count) : null };
+    }
+    const chi = samples.every(({ fluxErr }) => Number.isFinite(fluxErr) && fluxErr > 0)
+      ? samples.reduce((sum, { value, fluxErr }) => sum + (value / fluxErr) ** 2, 0) / samples.length
+      : null;
+    const covered = ["rms", "transit", "ingress", "egress"].every(name => metrics[name]?.count > 0);
+    const compatible = covered && state.depthPpt > 0
+      && Object.values(metrics).every(metric => metric.rms <= tolerance);
+    const plot = targetPlot(samples, windows[targetNodes.view.value], midtime, windowDays, exposure, modelAt);
+    return { metrics, chi, covered, compatible, midtime, exposure, tolerance, plot };
+  }
+
+  function targetPlot(samples, bounds, midtime, windowDays, exposure, modelAt) {
+    const first = samples[0].time;
+    const last = samples.at(-1).time;
+    const pad = bounds ? (bounds[1] - bounds[0]) * 0.25 : 0;
+    const start = bounds ? Math.max(first, bounds[0] - pad) : first;
+    const end = bounds ? Math.min(last, bounds[1] + pad) : last;
+    const source = samples.filter(point => point.time >= start && point.time <= end);
+    const halfSupport = windowDays / 2 + exposure / 2880;
+    const modelStart = Math.max(start, midtime - halfSupport);
+    const modelEnd = Math.min(end, midtime + halfSupport);
+    const model = [{ time: start, flux: modelAt(start) }];
+    if (modelStart < modelEnd) {
+      for (let i = 0; i < CURVE_SAMPLES; i += 1) {
+        const time = lerp(modelStart, modelEnd, i / (CURVE_SAMPLES - 1));
+        model.push({ time, flux: modelAt(time) });
+      }
+    }
+    model.push({ time: end, flux: modelAt(end) });
+    const stride = Math.max(1, Math.ceil(source.length / 650));
+    const points = [];
+    let residualMax = 0;
+    let lowest = 1;
+    let highest = 1;
+    for (const { flux } of model) {
+      lowest = Math.min(lowest, flux);
+      highest = Math.max(highest, flux);
+    }
+    for (const [index, point] of source.entries()) {
+      if (index % stride === 0) points.push(point);
+      lowest = Math.min(lowest, point.flux);
+      highest = Math.max(highest, point.flux);
+      residualMax = Math.max(residualMax, Math.abs(point.value));
+    }
+    return { start, end, points, model, lowest, highest, residualMax, modelAt };
+  }
+
+  function shapeClass() {
+    if (state.model === "screen") return "Thin closed screen";
+    if (state.model === "fragmented") return "Fragmented mask";
+    return "Single closed Bézier outline";
+  }
+
+  function updateTargetReadouts() {
+    const match = state.match;
+    curveTitle.textContent = match ? "Target, model and residual"
+      : state.compareCircle && state.fit ? "Light curve and fitted-circle residual" : "Simulated light curve";
+    if (!state.target) return;
+    for (const name of ["rms", "transit", "ingress", "egress"]) {
+      const metric = match?.metrics[name];
+      targetReadouts[name].textContent = metric?.count
+        ? `${metric.rms.toFixed(1)} ppm · ${metric.count}` : "—";
+    }
+    targetReadouts["chi-row"].hidden = match?.chi == null;
+    targetReadouts.chi.textContent = match?.chi?.toPrecision(3) ?? "—";
+    const enough = match?.covered;
+    targetNodes.match.textContent = !match ? "Enter a valid midtime, exposure and tolerance."
+      : state.maskArea === 0 ? "Place at least three anchors to test a closed outline."
+      : !enough ? "The target needs sampled ingress and egress to assess compatibility."
+      : state.depthPpt === 0 ? "This silhouette produces no dip along the selected chord."
+      : match.compatible ? `${shapeClass()} can reproduce this target at the selected tolerance.`
+      : `${shapeClass()} exceeds the selected tolerance at these settings.`;
+    targetNodes.match.classList.toggle("is-compatible", Boolean(match?.compatible));
+    targetNodes.mirror.disabled = state.maskArea === 0;
+    targetNodes.mirror.setAttribute("aria-pressed", String(state.mirrored));
+    targetNodes.save.disabled = !match?.compatible;
+    for (const option of targetNodes.view.options) {
+      option.disabled = option.value !== "full" && !state.target.windows[option.value];
+    }
+  }
+
+  function keepCandidate() {
+    refreshSimulation();
+    const match = state.match;
+    if (!match?.compatible) return;
+    const project = serializeProject();
+    const { scale, width, u1, u2, b, speed, mirrored } = project.params;
+    const key = JSON.stringify([
+      project.model, project.anchors, scale, width, u1, u2, b, speed, mirrored, match.midtime, match.exposure
+    ]);
+    if (state.candidates.some(candidate => candidate.key === key)) return;
+    state.candidates.push({
+      key, project, midtime: match.midtime, exposure: match.exposure, tolerance: match.tolerance,
+      label: `${shapeClass()}${mirrored ? " (mirrored)" : ""} · width ×${width.toFixed(2)} · speed ${speed.toFixed(2)}`,
+      rms: match.metrics.transit.rms, maxRms: Math.max(...Object.values(match.metrics).map(metric => metric.rms))
+    });
+    renderCandidates();
+  }
+
+  function renderCandidates() {
+    targetNodes.candidates.replaceChildren();
+    targetNodes.candidates.hidden = state.candidates.length === 0;
+    for (const [index, candidate] of state.candidates.entries()) {
+      const row = document.createElement("li");
+      const label = document.createElement("span");
+      label.textContent = `${candidate.label} · transit RMS ${candidate.rms.toFixed(1)} ppm · worst RMS ${candidate.maxRms.toFixed(1)} ppm of ${candidate.tolerance} ppm allowed`;
+      const restore = document.createElement("button");
+      restore.type = "button";
+      restore.className = "button button-secondary";
+      restore.textContent = `Load shape ${index + 1}`;
+      restore.addEventListener("click", () => {
+        targetNodes.midtime.value = String(candidate.midtime);
+        targetNodes.exposure.value = String(candidate.exposure);
+        targetNodes.tolerance.value = String(candidate.tolerance);
+        restoreProject(candidate.project);
+      });
+      row.append(label, restore);
+      targetNodes.candidates.append(row);
+    }
   }
 
   function canvasSize(canvas) {
@@ -574,17 +877,6 @@
     return geom.starRadius * 0.86;
   }
 
-  function shapePath(ctx) {
-    for (const boundary of state.boundaries) {
-      if (boundary.length < 3) continue;
-      ctx.moveTo(boundary[0].x, boundary[0].y);
-      for (let index = 1; index < boundary.length; index += 1) {
-        ctx.lineTo(boundary[index].x, boundary[index].y);
-      }
-      ctx.closePath();
-    }
-  }
-
   function drawStar(ctx, x, y, radius) {
     const glow = ctx.createRadialGradient(x - radius * 0.28, y - radius * 0.28, 0, x, y, radius * 1.24);
     glow.addColorStop(0, "#fff7b5");
@@ -596,31 +888,27 @@
     ctx.arc(x, y, radius * 1.12, 0, TAU);
     ctx.fill();
 
-    const disk = ctx.createRadialGradient(x - radius * 0.32, y - radius * 0.32, 0, x, y, radius);
-    disk.addColorStop(0, "#fff9c6");
-    disk.addColorStop(0.45, "#e9c85c");
-    disk.addColorStop(1, "#7c3d2e");
+    const disk = ctx.createRadialGradient(x, y, 0, x, y, radius);
+    const peak = Math.max(1, limbIntensity(0));
+    for (let index = 0; index <= 24; index += 1) {
+      const r = 1 - (1 - index / 24) ** 2;
+      const intensity = limbIntensity(Math.sqrt(1 - r * r)) / peak;
+      const rgb = [255, 249, 198].map(value => Math.round(value * (0.10 + 0.90 * intensity)));
+      disk.addColorStop(r, `rgb(${rgb.join(", ")})`);
+    }
     ctx.fillStyle = disk;
     ctx.beginPath();
     ctx.arc(x, y, radius, 0, TAU);
     ctx.fill();
 
-    ctx.strokeStyle = "rgba(244,240,230,0.2)";
-    ctx.lineWidth = 1;
-    for (let index = 1; index <= 5; index += 1) {
-      const yy = y - radius * 0.74 + index * radius * 0.28;
-      ctx.beginPath();
-      ctx.ellipse(x, yy, radius * 0.9, radius * 0.08, 0, 0, TAU);
-      ctx.stroke();
-    }
-
     if (state.b > 0.02) {
+      const chordY = y - trajectoryY() * radius;
       ctx.setLineDash([6, 6]);
       ctx.strokeStyle = "rgba(97,216,228,0.5)";
       ctx.lineWidth = 1.5;
       ctx.beginPath();
-      ctx.moveTo(x - radius * 1.5, y + state.b * radius);
-      ctx.lineTo(x + radius * 1.5, y + state.b * radius);
+      ctx.moveTo(x - radius * 1.5, chordY);
+      ctx.lineTo(x + radius * 1.5, chordY);
       ctx.stroke();
       ctx.setLineDash([]);
     }
@@ -630,14 +918,20 @@
     if (state.boundaries.length === 0) return;
     ctx.save();
     ctx.translate(centerX, centerY - trajectoryY() * radius);
-    ctx.scale(radius * state.scale, -radius * state.scale);
-    ctx.beginPath();
-    shapePath(ctx);
-    ctx.fillStyle = "rgba(4, 7, 6, 0.86)";
+    ctx.scale(radius * state.scale * state.width, (state.mirrored ? 1 : -1) * radius * state.scale);
+    ctx.fillStyle = "#040706";
     ctx.strokeStyle = "rgba(96, 211, 159, 0.92)";
     ctx.lineWidth = 0.018 / state.scale;
-    ctx.fill();
-    ctx.stroke();
+    for (const boundary of state.boundaries) {
+      ctx.beginPath();
+      ctx.moveTo(boundary[0].x, boundary[0].y);
+      for (let index = 1; index < boundary.length; index += 1) {
+        ctx.lineTo(boundary[index].x, boundary[index].y);
+      }
+      ctx.closePath();
+      ctx.fill("evenodd");
+      ctx.stroke();
+    }
     ctx.restore();
   }
 
@@ -665,7 +959,7 @@
 
     state.customAnchors.forEach((anchor, index) => {
       const x = geom.starX + anchor.x * radius;
-      const y = geom.starY - anchor.y * radius;
+      const y = geom.starY + (state.mirrored ? 1 : -1) * anchor.y * radius;
       ctx.fillStyle = "#e9c85c";
       ctx.beginPath();
       ctx.arc(x, y, 5, 0, TAU);
@@ -721,7 +1015,7 @@
     ctx.fillText("stellar disk", 26, 32);
     ctx.fillText(`flux ${currentFlux.toFixed(5)}`, 26, height - 28);
     ctx.textAlign = "right";
-    ctx.fillText("rasterized Bezier occulter", width - 26, 32);
+    ctx.fillText("Bezier occulter", width - 26, 32);
 
     if (state.model === "custom") {
       ctx.fillStyle = state.customAnchors.length >= 3 ? "#60d39f" : "#e9c85c";
@@ -739,31 +1033,40 @@
 
   function drawCurve() {
     const { ctx, width, height } = canvasSize(curveCanvas);
-    const showCircle = state.compareCircle && state.fit;
+    const match = state.match;
+    const showCircle = !state.target && state.compareCircle && state.fit;
+    const showResidual = Boolean(match || showCircle);
     const left = 56;
     const right = width - 24;
     const top = 30;
-    const mainBottom = showCircle ? height * 0.58 : height - 65;
+    const mainBottom = showResidual ? height * 0.58 : height - 65;
     const residualTop = mainBottom + 62;
     const residualBottom = height - 42;
-    let lowest = 1 - state.depthPpt / 1000;
-    let highest = 1;
-    for (const { flux } of state.observedCurve) {
-      lowest = Math.min(lowest, flux);
-      highest = Math.max(highest, flux);
+    let lowest = match ? match.plot.lowest : 1 - state.depthPpt / 1000;
+    let highest = match ? match.plot.highest : 1;
+    if (!match) {
+      for (const { flux } of state.observedCurve) {
+        lowest = Math.min(lowest, flux);
+        highest = Math.max(highest, flux);
+      }
     }
     if (showCircle) {
       for (const { flux } of state.circleCurve) lowest = Math.min(lowest, flux);
     }
-    const fluxMin = Math.max(0, 1 - Math.max(0.01, (1 - lowest) * 1.1));
-    const fluxMax = highest + Math.max(0.001, (highest - fluxMin) * 0.035);
-    const residualMax = Math.max(
-      0.002,
-      ...state.residuals.map(point => Math.abs(point.value) * 1.1)
-    );
+    const span = Math.max(match ? 0.0001 : 0.01, highest - lowest);
+    const fluxMin = lowest - span * 0.095;
+    const fluxMax = highest + span * 0.06;
+    const fluxDigits = span < 0.002 ? 5 : span < 0.02 ? 4 : 3;
+    const residualMax = match
+      ? Math.max(0.000005, match.plot.residualMax * 1.1)
+      : Math.max(0.002, ...state.residuals.map(point => Math.abs(point.value) * 1.1));
 
     function xFor(phase) {
       return left + phase * (right - left);
+    }
+
+    function timeFraction(time) {
+      return (time - match.plot.start) / (match.plot.end - match.plot.start);
     }
 
     function yFor(flux) {
@@ -793,7 +1096,7 @@
       ctx.moveTo(left, y);
       ctx.lineTo(right, y);
       ctx.stroke();
-      ctx.fillText(lerp(fluxMax, fluxMin, fraction).toFixed(3), left - 6, y);
+      ctx.fillText(lerp(fluxMax, fluxMin, fraction).toFixed(fluxDigits), left - 6, y);
     }
     ctx.textAlign = "center";
     for (let index = 0; index <= 8; index += 1) {
@@ -803,15 +1106,19 @@
       ctx.moveTo(x, top);
       ctx.lineTo(x, mainBottom);
       ctx.stroke();
-      if (index % 2 === 0) ctx.fillText((24 * phaseToTime(phase)).toFixed(1), x, mainBottom + 12);
-      if (showCircle) {
+      if (index % 2 === 0) {
+        const days = match
+          ? lerp(match.plot.start, match.plot.end, phase) - match.midtime : phaseToTime(phase);
+        ctx.fillText((24 * days).toFixed(match && targetNodes.view.value !== "full" ? 2 : 1), x, mainBottom + 12);
+      }
+      if (showResidual) {
         ctx.beginPath();
         ctx.moveTo(x, residualTop);
         ctx.lineTo(x, residualBottom);
         ctx.stroke();
       }
     }
-    ctx.fillText("Hours from window midpoint", (left + right) / 2, mainBottom + 29);
+    ctx.fillText(match ? "Hours from target midtime" : "Hours from window midpoint", (left + right) / 2, mainBottom + 29);
     ctx.textBaseline = "alphabetic";
 
     ctx.strokeStyle = "rgba(244,240,230,0.32)";
@@ -838,15 +1145,22 @@
     ctx.strokeStyle = "#60d39f";
     ctx.lineWidth = 3;
     ctx.beginPath();
-    state.curve.forEach((point, index) => {
-      const x = xFor(point.phase);
+    (match ? match.plot.model : state.curve).forEach((point, index) => {
+      const x = xFor(match ? timeFraction(point.time) : point.phase);
       const y = yFor(point.flux);
       if (index === 0) ctx.moveTo(x, y);
       else ctx.lineTo(x, y);
     });
     ctx.stroke();
 
-    if (state.noisePpm > 0 || state.finiteExposure) {
+    if (match) {
+      ctx.fillStyle = "#61d8e4";
+      for (const point of match.plot.points) {
+        ctx.beginPath();
+        ctx.arc(xFor(timeFraction(point.time)), yFor(point.flux), 2.5, 0, TAU);
+        ctx.fill();
+      }
+    } else if (state.noisePpm > 0 || state.finiteExposure) {
       ctx.fillStyle = "rgba(244,240,230,0.5)";
       const radius = Math.max(1.2, Math.min(2.6, (right - left) / state.observedCurve.length));
       const stride = Math.max(1, Math.ceil(state.observedCurve.length / 240));
@@ -858,22 +1172,32 @@
       }
     }
 
-    ctx.fillStyle = "#f2745f";
-    ctx.beginPath();
-    ctx.arc(xFor(state.phase), yFor(fluxAtPhase(state.phase)), 5, 0, TAU);
-    ctx.fill();
+    const time = match ? match.midtime + phaseToTime(state.phase) : 0;
+    const marker = match ? timeFraction(time) : state.phase;
+    if (marker >= 0 && marker <= 1) {
+      ctx.fillStyle = "#f2745f";
+      ctx.beginPath();
+      ctx.arc(xFor(marker), yFor(match ? match.plot.modelAt(time) : fluxAtPhase(state.phase)), 5, 0, TAU);
+      ctx.fill();
+    }
 
     ctx.fillStyle = "rgba(244,240,230,0.62)";
     ctx.font = "800 12px Inter, system-ui, sans-serif";
     ctx.textAlign = "left";
     ctx.fillText("Relative flux", left, 18);
     ctx.fillStyle = "rgba(96,211,159,0.9)";
-    ctx.fillText("Bezier raster", left, height - 14);
-    if (showCircle) {
+    ctx.fillText(match ? "Shape model" : "Bézier model", left, height - 14);
+    if (match) {
+      ctx.fillStyle = "#61d8e4";
+      ctx.textAlign = "right";
+      ctx.fillText("Target samples", right, height - 14);
+    } else if (showCircle) {
       ctx.fillStyle = "rgba(242,116,95,0.85)";
       ctx.textAlign = "right";
       ctx.fillText("Fitted circle", right, height - 14);
+    }
 
+    if (showResidual) {
       ctx.strokeStyle = "rgba(233,200,92,0.42)";
       ctx.lineWidth = 1;
       ctx.beginPath();
@@ -883,24 +1207,31 @@
 
       ctx.strokeStyle = "#e9c85c";
       ctx.lineWidth = 2;
-      ctx.beginPath();
-      state.residuals.forEach((point, index) => {
-        const x = xFor(point.phase);
-        const y = residualYFor(point.value);
-        if (index === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
-      });
-      ctx.stroke();
-
-      const activeResidual = state.residuals[Math.round(state.phase * (state.residuals.length - 1))];
       ctx.fillStyle = "#e9c85c";
-      ctx.beginPath();
-      ctx.arc(xFor(activeResidual.phase), residualYFor(activeResidual.value), 4, 0, TAU);
-      ctx.fill();
+      if (match) {
+        for (const { time, value } of match.plot.points) {
+          ctx.beginPath();
+          ctx.arc(xFor(timeFraction(time)), residualYFor(value), 2, 0, TAU);
+          ctx.fill();
+        }
+      } else {
+        ctx.beginPath();
+        state.residuals.forEach((point, index) => {
+          const x = xFor(point.phase);
+          const y = residualYFor(point.value);
+          if (index === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        });
+        ctx.stroke();
+        const activeResidual = state.residuals[Math.round(state.phase * (state.residuals.length - 1))];
+        ctx.beginPath();
+        ctx.arc(xFor(activeResidual.phase), residualYFor(activeResidual.value), 4, 0, TAU);
+        ctx.fill();
+      }
       ctx.textAlign = "left";
-      ctx.fillText("Circle − Bezier residual", left, residualTop - 8);
+      ctx.fillText(match ? "Shape model − target" : "Circle − Bézier residual", left, residualTop - 8);
       ctx.textAlign = "right";
-      ctx.fillText(`±${(residualMax * 1000).toFixed(1)} ppt`, right, residualTop - 8);
+      ctx.fillText(match ? `±${(residualMax * 1e6).toFixed(0)} ppm` : `±${(residualMax * 1000).toFixed(1)} ppt`, right, residualTop - 8);
     }
   }
 
@@ -912,6 +1243,7 @@
 
   function setModel(model, importedAnchors) {
     state.model = model;
+    state.mirrored = false;
     state.playing = model !== "custom";
     if (model === "random") {
       state.modelName = importedAnchors ? "Random Bezier (imported)" : "Random Bezier";
@@ -959,7 +1291,13 @@
     const anchorCount = state.model === "custom" ? state.customAnchors.length : state.anchors.length;
     modelLabel.textContent = state.modelName;
     scaleValue.textContent = state.scale.toFixed(2);
-    statsLabel.textContent = `Equivalent Rp/R* ${state.equivalentRadius.toFixed(3)} · u1 ${state.u1.toFixed(2)} · u2 ${state.u2.toFixed(2)} · b ${state.b.toFixed(2)}`;
+    widthValue.textContent = state.width.toFixed(2);
+    statsLabel.textContent = `Equivalent Rp/R* ${state.equivalentRadius.toFixed(3)} · u1 ${state.u1.toFixed(2)} · u2 ${state.u2.toFixed(2)} · y/R* ${trajectoryY().toFixed(2)}`;
+    const clipped = state.u1 + state.u2 > 1 + 1e-12;
+    const limbBrightened = state.u1 + 2 * state.u2 < -1e-12;
+    limbNote.textContent = clipped ? "Intensity reaches zero inside the stellar limb for these coefficients."
+      : limbBrightened ? "These coefficients brighten the outer limb."
+      : `Limb intensity is ${(100 * limbIntensity(0)).toFixed(0)}% of the center.`;
     anchorLabel.textContent = `Anchors ${anchorCount}`;
     if (customGuideCount) {
       customGuideCount.textContent = state.model !== "custom"
@@ -971,7 +1309,7 @@
     depthLabel.textContent = `Depth ${state.depthPpt.toFixed(1)} ppt`;
     stageTitle.textContent = state.model === "custom"
       ? "Custom anchor shadow across stellar disk"
-      : "Raster shadow across stellar disk";
+      : "Shadow across stellar disk";
 
     const sampling = state.repeat ? repeatSampling() : null;
     sumNodes.duration.textContent = sampling
@@ -984,6 +1322,7 @@
     sumNodes.fitRp.textContent = state.fit ? state.fit.p.toFixed(4) : "—";
     sumNodes.fitB.textContent = state.fit ? state.fit.b.toFixed(3) : "—";
     sumNodes.rms.textContent = state.fit ? `${state.fit.rmsPpt.toFixed(2)} ppt` : "—";
+    updateTargetReadouts();
   }
 
   function addCustomAnchor(event) {
@@ -993,7 +1332,7 @@
     const geom = stageGeometry(width, height);
     const radius = customEditorRadius(geom);
     const x = (event.clientX - rect.left - geom.starX) / radius;
-    const y = -(event.clientY - rect.top - geom.starY) / radius;
+    const y = (state.mirrored ? 1 : -1) * (event.clientY - rect.top - geom.starY) / radius;
     if (Math.hypot(x, y) > 1) return;
 
     const existingIndex = state.customAnchors.findIndex(anchor => Math.hypot(anchor.x - x, anchor.y - y) < 0.12);
@@ -1011,7 +1350,7 @@
 
   function serializeProject() {
     return {
-      version: 2,
+      version: 3,
       mission: "tarang",
       quarter: 666,
       model: state.model,
@@ -1019,9 +1358,11 @@
       boundaries: state.boundaries,
       params: {
         scale: state.scale,
+        width: state.width,
         u1: state.u1,
         u2: state.u2,
         b: state.b,
+        mirrored: state.mirrored,
         speed: state.speed,
         noisePpm: state.noisePpm,
         cadenceSec: state.cadenceSec,
@@ -1095,11 +1436,14 @@
       `# quarter: 666`,
       `# model: ${state.modelName}`,
       `# structure_scale: ${state.scale.toFixed(4)}`,
+      `# structure_width_multiplier: ${state.width.toFixed(4)}`,
       `# rp_over_rstar_geometric: ${state.equivalentRadius.toFixed(6)}`,
       `# rp_over_rstar_fitted_circle: ${state.fit ? state.fit.p.toFixed(6) : "n/a"}`,
       `# impact_parameter_fitted: ${state.fit ? state.fit.b.toFixed(4) : "n/a"}`,
       `# limb_darkening: quadratic u1=${state.u1.toFixed(4)} u2=${state.u2.toFixed(4)}`,
       `# impact_parameter_b: ${state.b.toFixed(4)}`,
+      `# chord_y_rstar: ${trajectoryY().toFixed(4)}`,
+      `# mirrored_silhouette: ${state.mirrored}`,
       `# data_span_days: ${(state.repeat ? Number(spanSelect.value) : transitWindowDays()).toFixed(6)}`,
       `# cadence_sec: ${state.cadenceSec}`,
       `# noise_ppm: ${state.noisePpm}`,
@@ -1165,6 +1509,8 @@
       input.value = String(input === seedInput ? Math.max(0, Math.floor(value)) : value);
       state[key] = input.valueAsNumber;
     }
+    widthInput.value = String(Number.isFinite(params.width) ? params.width : 1);
+    state.width = widthInput.valueAsNumber;
     for (const [key, input] of [
       ["finiteExposure", exposureInput], ["repeat", repeatInput], ["compareCircle", compareInput]
     ]) {
@@ -1185,6 +1531,7 @@
 
     if (model === "custom") state.customAnchors = anchors;
     setModel(model, model === "random" && anchors.length >= 3 ? anchors : undefined);
+    state.mirrored = params.mirrored === true;
   }
 
   let latestImport = 0;
@@ -1203,6 +1550,47 @@
       if (id === latestImport) importStatus.textContent = `Could not load project. ${error.message}`;
     }
   }
+
+  let latestTargetImport = 0;
+  targetNodes.load.addEventListener("click", () => targetNodes.file.click());
+  targetNodes.file.addEventListener("change", async () => {
+    const file = targetNodes.file.files?.[0];
+    if (!file) return;
+    const id = ++latestTargetImport;
+    targetNodes.file.value = "";
+    try {
+      if (file.size > 2_000_000) throw new Error("Use a single-transit CSV under 2 MB.");
+      const source = await file.text();
+      if (id !== latestTargetImport) return;
+      setTarget(parseTargetCsv(source), file.name);
+    } catch (error) {
+      if (id === latestTargetImport) targetNodes.status.textContent = `Could not load target. ${error.message}`;
+    }
+  });
+  targetNodes.capture.addEventListener("click", () => {
+    refreshSimulation();
+    const points = state.observedCurve.map(({ time, model }) => ({ time, flux: model }));
+    if (points.length < 5 || state.depthPpt === 0) {
+      targetNodes.status.textContent = "Simulate a transit with at least five samples to use it as a target.";
+      return;
+    }
+    latestTargetImport += 1;
+    const exposure = state.finiteExposure ? state.cadenceSec / 60 : 0;
+    setTarget({ points, midtime: 0, exposure }, `Simulated target · ${state.modelName}`);
+  });
+  targetNodes.clear.addEventListener("click", () => {
+    latestTargetImport += 1;
+    setTarget(null);
+  });
+  for (const input of [targetNodes.midtime, targetNodes.exposure, targetNodes.tolerance]) {
+    input.addEventListener("input", invalidateObservations);
+  }
+  targetNodes.view.addEventListener("change", invalidateObservations);
+  targetNodes.mirror.addEventListener("click", () => {
+    state.mirrored = !state.mirrored;
+    invalidateCurve();
+  });
+  targetNodes.save.addEventListener("click", keepCandidate);
 
   modelButtons.forEach(button => {
     button.addEventListener("click", () => setModel(button.dataset.shapeModel));
@@ -1227,6 +1615,11 @@
 
   scaleInput.addEventListener("input", () => {
     state.scale = Number(scaleInput.value);
+    invalidateCurve();
+  });
+
+  widthInput.addEventListener("input", () => {
+    state.width = Number(widthInput.value);
     invalidateCurve();
   });
 
@@ -1304,7 +1697,7 @@
 
   compareInput.addEventListener("change", () => {
     state.compareCircle = compareInput.checked;
-    requestFrame();
+    invalidateObservations();
   });
 
   stageCanvas.addEventListener("pointerdown", addCustomAnchor);

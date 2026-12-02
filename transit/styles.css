@@ -2114,6 +2114,92 @@ h1 {
   accent-color: var(--green);
 }
 
+.bezier-limb-note {
+  grid-column: 1 / -1;
+  color: var(--muted);
+}
+
+.bezier-target {
+  display: grid;
+  gap: 10px;
+  margin-bottom: 14px;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: rgba(13, 15, 13, 0.76);
+  box-shadow: var(--shadow);
+}
+
+.bezier-target h2,
+.bezier-target p {
+  margin: 0;
+}
+
+.bezier-target h2 {
+  font-size: 1.15rem;
+}
+
+.bezier-target-help {
+  color: var(--muted);
+  font-size: 0.86rem;
+}
+
+.bezier-target-help:empty {
+  display: none;
+}
+
+.bezier-degeneracy-note {
+  padding: 0 14px 12px;
+  color: var(--muted);
+  font-size: 0.86rem;
+}
+
+.bezier-target-details {
+  display: grid;
+  gap: 10px;
+}
+
+.bezier-target .bezier-slider-grid {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 170px), 1fr));
+}
+
+.bezier-target-match {
+  color: var(--amber);
+  font-weight: 800;
+}
+
+.bezier-target-match.is-compatible {
+  color: var(--green);
+}
+
+.bezier-target-candidates {
+  display: grid;
+  gap: 8px;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.bezier-target-candidates li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+}
+
+.bezier-target [hidden] {
+  display: none;
+}
+
+.bezier-target button:disabled {
+  opacity: 0.48;
+  cursor: default;
+}
+
 .bezier-scale-label {
   display: flex;
   justify-content: space-between;
